@@ -4,6 +4,7 @@ using CUE4Parse.Encryption.Aes;
 using CUE4Parse.FileProvider;
 using CUE4Parse.FileProvider.Objects;
 using CUE4Parse.MappingsProvider.Usmap;
+using CUE4Parse.UE4.Assets.Exports;
 using CUE4Parse.UE4.Assets.Exports.Internationalization;
 using CUE4Parse.UE4.Localization;
 using CUE4Parse.UE4.Objects.UObject;
@@ -282,6 +283,44 @@ public sealed class GameSession
     }
 
     /// <summary>
+    /// The copy of any file the game loads (<see cref="Engine"/>), or null when no container has
+    /// it. Every read by path goes through here, not through the provider's own lookup: since the
+    /// 11-05 patch FOUR patch containers tie at read order 103, and the provider handed the hero
+    /// skin table back from an older one, which the current usmap reads as no rows at all -- the
+    /// voice-lines tab came up with no heroes. Which copy it returned changed from run to run.
+    /// </summary>
+    public GameFile EngineFile(string path)
+    {
+        GameFile best = null;
+        foreach (var vfs in Provider.MountedVfs)
+            if (vfs.Files.TryGetValue(path, out var f)) best = Engine(f, best);
+        return best ?? (Provider.Files.TryGetValue(path, out var loose) ? loose : null);
+    }
+
+    /// <summary>
+    /// An object out of the copy of its package the game loads. The path is an object path in
+    /// either form CUE4Parse takes: Marvel/Content/X/Y.Y or /Game/X/Y.Y.
+    /// </summary>
+    public T LoadObject<T>(string objectPath) where T : UObject =>
+        TryLoadObject<T>(objectPath, out var found) ? found
+            : throw new FileNotFoundException($"the game has no {typeof(T).Name} at {objectPath}");
+
+    public bool TryLoadObject<T>(string objectPath, out T found) where T : UObject
+    {
+        found = null;
+        var path = objectPath.TrimStart('/');
+        if (path.StartsWith("Game/", StringComparison.OrdinalIgnoreCase)) path = "Marvel/Content/" + path["Game/".Length..];
+        var dot = path.LastIndexOf('.');
+        var hasName = dot > path.LastIndexOf('/');
+        var package = hasName ? path[..dot] : path;
+        var name = hasName ? path[(dot + 1)..] : Path.GetFileName(path);
+        if (EngineFile(package + ".uasset") is not { } file) return false;
+        found = Provider.LoadPackage(file).GetExports().OfType<T>()
+                        .FirstOrDefault(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        return found is not null;
+    }
+
+    /// <summary>
     /// One entry per .bnk path, so every walk that needs a bank asks the same question
     /// once. The catalogue, the media index and the builder each used to deduplicate the
     /// provider's repeated paths on their own and each kept whichever copy it met first,
@@ -352,11 +391,8 @@ public sealed class GameSession
     {
         _loc.Clear();
         var path = $"Marvel/Content/Localization/Game/{code}/Game.locres";
-        if (!Provider.Files.TryGetValue(path, out var f))
-        {
-            path = "Marvel/Content/Localization/Game/en/Game.locres";
-            if (!Provider.Files.TryGetValue(path, out f)) return;
-        }
+        var f = EngineFile(path) ?? EngineFile("Marvel/Content/Localization/Game/en/Game.locres");
+        if (f is null) return;
         using var ar = f.CreateReader();
         foreach (var (ns, keys) in new FTextLocalizationResource(ar).Entries)
             foreach (var (k, e) in keys)
@@ -384,7 +420,7 @@ public sealed class GameSession
                 if (!_tableNamespace.TryGetValue(id, out var ns))
                 {
                     ns = id;
-                    if (Provider.TryLoadPackageObject<UStringTable>(id, out var st))
+                    if (TryLoadObject<UStringTable>(id, out var st))
                         ns = st.StringTable.TableNamespace;
                     _tableNamespace[id] = ns;
                 }
@@ -433,8 +469,7 @@ public sealed class GameSession
             try
             {
                 var pkg = path[..^".uasset".Length];
-                var dt = Provider.LoadPackageObject<UDataTable>(pkg + "." + Path.GetFileName(pkg));
-                if (dt is null) continue;
+                var dt = LoadObject<UDataTable>(pkg + "." + Path.GetFileName(pkg));
                 foreach (var (_, row) in dt.RowMap)
                 {
                     var ev = row.GetOrDefault<FPackageIndex>("Event")?.Name;
@@ -558,6 +593,16 @@ public sealed class GameSession
         Loc($"601_HeroUIAsset_{charId}_ST", $"UIHeroTable_{charId}0_HeroBasic_TName") ??
         Loc($"123_Customize_{charId}_ST", $"MarvelItemTable_{charId}_ItemName") ??
         charId;
+
+    /// <summary>An ability's name in the active language, or null. Its id starts with its hero's.</summary>
+    public string AbilityName(string abilityId)
+    {
+        if (abilityId is not { Length: >= 5 }) return null;
+        var name = Loc($"604_Ability_{abilityId[..4]}_ST", $"MarvelAbilityTable_{abilityId}_TName");
+        // Some are stored in capitals for the ability bar.
+        return name is null || name.Any(char.IsLower) ? name
+             : System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(name.ToLowerInvariant());
+    }
 
     /// <summary>A skin's name in the active language (skin id as in 1024001), or the id.</summary>
     public string SkinName(string charId, string skinId) =>

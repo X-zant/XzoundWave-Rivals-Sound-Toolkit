@@ -1,0 +1,37 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="MRAudioKit.UI.PlaybackWindow"
+        Title="How this event plays" Width="460" Height="620"
+        MinWidth="380" MinHeight="320"
+        WindowStartupLocation="CenterOwner"
+        Background="{StaticResource Bg}">
+  <Window.Styles>
+    <!-- Styles do not cross a window boundary, so the main window's rules are restated. -->
+    <Style Selector="Button.tool">
+      <Setter Property="Background" Value="{StaticResource Bg2}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="2"/>
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="Foreground" Value="{StaticResource Fg}"/>
+    </Style>
+    <Style Selector="Button.key">
+      <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style Selector="Button.play">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Padding" Value="8,3"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+  </Window.Styles>
+  <DockPanel>
+    <TextBlock x:Name="Status" DockPanel.Dock="Bottom" Margin="16,6" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+      <StackPanel x:Name="Body" Spacing="10" Margin="16,12"/>
+    </ScrollViewer>
+  </DockPanel>
+</Window>

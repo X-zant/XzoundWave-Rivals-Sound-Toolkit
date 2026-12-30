@@ -31,6 +31,11 @@ public sealed class ProjectLayer
     public uint MediaId { get; set; }
     /// <summary>What the layer's ids are hashed from (<see cref="EventLayer.Ids.For"/>).</summary>
     public string Name { get; set; } = "";
+    /// <summary>
+    /// Played instead of <see cref="Template"/> some of the time rather than beside it: the event
+    /// picks one of the game's sound and its alternatives each time (<see cref="EventAlternative"/>).
+    /// </summary>
+    public bool Alternative { get; set; }
 
     [System.Text.Json.Serialization.JsonIgnore]
     public EventLayer.Ids Ids => EventLayer.Ids.For(Name);
@@ -52,8 +57,11 @@ public static class LayerManifest
 
     /// <summary>One layer, by every id it added, and what it was made from.</summary>
     /// <param name="Container">its own copy of a random container, which holds <see cref="SoundId"/>; 0 when it is a Sound in the mixer</param>
+    /// <param name="Alternative">an alternative (<see cref="EventAlternative"/>): <see cref="SoundId"/> sits in <see cref="Container"/>
+    /// beside <see cref="Template"/>, and there is no Play of its own (<see cref="PlayId"/> 0)</param>
     public sealed record Entry(string Name, string EventName, uint EventId, uint Template, uint Mixer, bool StopsWithTemplate,
-                               uint SoundId, uint PlayId, uint MediaId, IReadOnlyList<Stop> Stops, uint Container = 0);
+                               uint SoundId, uint PlayId, uint MediaId, IReadOnlyList<Stop> Stops, uint Container = 0,
+                               bool Alternative = false);
 
     /// <summary>A layer taken out of a bank, with its audio.</summary>
     public sealed record Taken(Entry Entry, byte[] Wem);
@@ -103,9 +111,41 @@ public static class LayerManifest
                         stops.Add(new Stop(se, si));
             list.Add(new Entry((string)o["name"] ?? "", (string)o["event"], ev, t, mx,
                                o["stopsWithTemplate"] is JsonValue w && w.TryGetValue(out bool wb) && wb, s, p, m, stops,
-                               U("container", out var cn) ? cn : 0));
+                               U("container", out var cn) ? cn : 0,
+                               o["alternative"] is JsonValue av && av.TryGetValue(out bool ab) && ab));
         }
         return list;
+    }
+
+    /// <summary>The levels this app set in the bank (<see cref="SoundLevels"/>), by Sound: the multiplier on the game's own.</summary>
+    public static Dictionary<uint, double> Levels(JsonObject manifest)
+    {
+        var levels = new Dictionary<uint, double>();
+        if (manifest?["levels"] is JsonObject o)
+            foreach (var (sound, gain) in o)
+                if (uint.TryParse(sound, out var id) && gain is JsonValue v && v.TryGetValue(out double g)) levels[id] = g;
+        return levels;
+    }
+
+    /// <summary>The bank's manifest with these levels, everything else in it as it was.</summary>
+    public static void WriteLevels(HircBank bank, IReadOnlyDictionary<uint, double> levels, string bankPath, byte[] game)
+    {
+        var manifest = Read(bank);
+        manifest.Remove("levels");
+        if (levels.Count > 0)
+            manifest["levels"] = new JsonObject(levels.OrderBy(l => l.Key).Select(l => KeyValuePair.Create(l.Key.ToString(), (JsonNode)l.Value)));
+        Write(bank, manifest, Entries(manifest), bankPath, game);
+    }
+
+    /// <summary>The levels a bank's manifest names; none for a bank without one.</summary>
+    public static Dictionary<uint, double> LevelsIn(byte[] bytes)
+    {
+        try
+        {
+            if (!BnkBuilder.ReadSections(bytes).Any(s => s.Tag == VoiceLineBuilder.ManifestTag)) return [];
+            return Levels(Read(HircBank.Parse("levels", bytes)));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return []; }
     }
 
     private static JsonObject ToJson(Entry e)
@@ -118,6 +158,7 @@ public static class LayerManifest
             ["stops"] = new JsonArray([.. e.Stops.Select(s => (JsonNode)new JsonObject { ["eventId"] = s.EventId, ["stopId"] = s.StopId })]),
         };
         if (e.Container != 0) o["container"] = e.Container;
+        if (e.Alternative) o["alternative"] = true;
         return o;
     }
 
@@ -138,7 +179,8 @@ public static class LayerManifest
                 ["sha256"] = Convert.ToHexString(SHA256.HashData(game)).ToLowerInvariant(),
             };
         bank.Sections.RemoveAll(s => s.Tag == VoiceLineBuilder.ManifestTag);
-        var carries = manifest["layers"] is not null || manifest["lines"] is JsonArray { Count: > 0 } || manifest["previous"] is not null;
+        var carries = manifest["layers"] is not null || manifest["lines"] is JsonArray { Count: > 0 } || manifest["previous"] is not null
+                      || manifest["levels"] is JsonObject { Count: > 0 } || manifest["playback"] is JsonArray { Count: > 0 };
         if (!carries) return;
         var json = Encoding.UTF8.GetBytes(manifest.ToJsonString(new JsonSerializerOptions
             { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
@@ -160,6 +202,13 @@ public static class LayerManifest
         var taken = new List<Taken>();
         foreach (var e in Entries(manifest).Where(e => which is null || which(e)))
         {
+            if (e.Alternative)
+            {
+                var has = bank.Objects.Any(o => o.Id == e.SoundId && o.Node is HierarchySoundSfxVoice s && s.Source.SourceId == e.MediaId);
+                var audio = has ? EventAlternative.TakeOut(bank, e.SoundId, e.MediaId, e.Container) : null;
+                if (has) taken.Add(new Taken(e, audio));
+                continue;
+            }
             var sound = bank.Objects.FirstOrDefault(o => o.Id == e.SoundId && o.Node is HierarchySoundSfxVoice s && s.Source.SourceId == e.MediaId);
             if (sound is null) continue;
             var wem = bank.Media.Any(m => m.Id == e.MediaId) ? bank.MediaBytes(e.MediaId) : null;
@@ -203,6 +252,11 @@ public static class LayerManifest
         return taken;
     }
 
+    /// <summary>The entry for an alternative just added.</summary>
+    public static Entry Of(string name, string eventName, uint eventId, EventAlternative.Added added) =>
+        new(name, eventName, eventId, added.Template, added.MixerId, false, added.Ids.SoundId, 0, added.Ids.MediaId, [],
+            added.Container, Alternative: true);
+
     /// <summary>The entry for a layer just added.</summary>
     public static Entry Of(string name, string eventName, uint eventId, EventLayer.Added added, bool stopsWithTemplate) =>
         new(name, eventName, eventId, added.Template, added.MixerId, stopsWithTemplate,
@@ -231,6 +285,12 @@ public static class LayerBuild
                            : $"the sound it copied ({template}) is muted in the game; it now copies {Kind(bank, now.Value)}";
         return now;
     }
+
+    /// <summary>What an event's Play names for this template: itself, or the container an alternative put it in.</summary>
+    private static uint Placed(HircBank bank, uint ev, uint template) =>
+        ((HierarchyEvent)bank.Nodes[ev]).EventActionIds.Select(a => bank.Nodes.GetValueOrDefault(a)).OfType<HierarchyEventAction>()
+            .Any(a => a.EventActionType == EAkActionType.Play && a.ReferencedId == template)
+        || !bank.Nodes.ContainsKey(EventAlternative.WrapId(template)) ? template : EventAlternative.WrapId(template);
 
     public sealed record Result(List<string> Outputs, List<string> Log);
 
@@ -267,9 +327,12 @@ public static class LayerBuild
             return null;
         }
         var what = Kind(bank, template);
+        // A Sound that an alternative (an open mod's) has put in a container is played through that container.
+        var wrap = EventAlternative.WrapId(template);
         bool PlaysIt(uint ev) => bank.Nodes.GetValueOrDefault(ev) is HierarchyEvent he &&
             he.EventActionIds.Any(a => bank.Nodes.GetValueOrDefault(a) is HierarchyEventAction
-                                       { EventActionType: EAkActionType.Play } p && p.ReferencedId == template);
+                                       { EventActionType: EAkActionType.Play } p &&
+                                       (p.ReferencedId == template || p.ReferencedId == wrap && bank.Nodes.ContainsKey(wrap)));
         if (eventName is not null && PlaysIt(VoiceLine.Fnv(eventName))) return VoiceLine.Fnv(eventName);
         if (PlaysIt(eventId)) return eventId;
         var players = bank.Objects.Where(o => o.Type == EAKBKHircType.Event && PlaysIt(o.Id)).Select(o => o.Id).ToList();
@@ -296,13 +359,16 @@ public static class LayerBuild
     /// </summary>
     /// <param name="wemOf">the layer's staged audio, as a wem</param>
     public static Result Apply(GameSession session, IReadOnlyList<ProjectLayer> layers, Func<uint, byte[]> wemOf,
-                               string work, BankBase baseBanks)
+                               string work, BankBase baseBanks, IReadOnlyList<ProjectPlayback> rules = null)
     {
+        rules ??= [];
         var outputs = new List<string>();
         var log = new List<string>();
-        foreach (var group in layers.GroupBy(l => l.Bank, StringComparer.OrdinalIgnoreCase))
+        foreach (var bp in layers.Select(l => l.Bank).Concat(rules.Select(r => r.Bank)).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            var bp = group.Key;
+            // A sound played alongside copies what the event plays, so it goes in before that is put in a container.
+            var group = layers.Where(l => string.Equals(l.Bank, bp, StringComparison.OrdinalIgnoreCase)).OrderBy(l => l.Alternative).ToList();
+            var wanted = rules.Where(r => string.Equals(r.Bank, bp, StringComparison.OrdinalIgnoreCase)).ToList();
             var dest = Path.Combine(work, bp.Replace('/', Path.DirectorySeparatorChar));
             var rebuilt = File.Exists(dest);
             var src = rebuilt ? File.ReadAllBytes(dest)
@@ -314,6 +380,7 @@ public static class LayerBuild
             log.Add($"LAYER {Path.GetFileName(bp)}{(rebuilt ? " (on top of this build's copy)" : "")}:");
 
             var manifest = LayerManifest.Read(bank);
+            var had = EventPlayback.TakeOff(bank, manifest);
             // The project's own, by the name its ids are hashed from or its media id.
             bool Ours(LayerManifest.Entry e) => group.Any(l => l.MediaId == e.MediaId || l.Name == e.Name);
             foreach (var old in LayerManifest.TakeOut(bank, manifest, Ours))
@@ -334,11 +401,21 @@ public static class LayerBuild
                 var ev = EventFor(bank, l.EventName, l.Event, l.Template, out var why, out var moved)
                          ?? throw new InvalidDataException($"the added sound on {what} cannot be built: {why}");
                 var now = moved ? session.EventName(ev) ?? ev.ToString() : what;
+                if (l.Alternative)
+                {
+                    var alt = EventAlternative.Add(bank, ev, wem, ids, EventAlternative.TemplateIn(session, bank));
+                    entries.Add(LayerManifest.Of(l.Name, moved ? session.EventName(ev) : l.EventName, ev, alt));
+                    log.Add($"  {what} (alternative):");
+                    if (moved) log.Add($"    no longer plays {Kind(bank, l.Template)}; {now} is the one event that does, and plays it instead");
+                    log.AddRange(alt.Log.Select(x => "    " + x));
+                    continue;
+                }
                 var template = Heard(bank, ev, l.Template, out var note)
                                ?? throw new InvalidDataException($"the added sound on {what} cannot be built: {note}; remove it");
-                var stops = l.Stops ? EventLayer.StopsOf(bank, template) : [];
-                var added = EventLayer.Add(bank, ev, wem, ids, template, stops);
-                entries.Add(LayerManifest.Of(l.Name, moved ? session.EventName(ev) : l.EventName, ev, added, l.Stops));
+                var plays = Placed(bank, ev, template);
+                var stops = l.Stops ? EventLayer.StopsOf(bank, plays) : [];
+                var added = EventLayer.Add(bank, ev, wem, ids, plays, stops);
+                entries.Add(LayerManifest.Of(l.Name, moved ? session.EventName(ev) : l.EventName, ev, added, l.Stops) with { Template = template });
                 log.Add($"  {what}:");
                 if (moved) log.Add($"    no longer plays {Kind(bank, l.Template)}; {now} is the one event that does, and plays it instead");
                 if (note is not null) log.Add("    " + note);
@@ -346,6 +423,25 @@ public static class LayerBuild
                 if (l.Stops && stops.Count == 0)
                     log.Add($"    nothing in this bank stops {Kind(bank, template)} any more, so it plays to the end");
             }
+            // How the events play, once every sound is in: the project's rule, or the open mod's where it has none.
+            var played = new List<EventPlayback.Entry>();
+            foreach (var r in wanted)
+            {
+                if (bank.Nodes.ContainsKey(r.Template) && EventPlayback.ContainerOf(bank, r.Template) is null)
+                {
+                    log.Add($"  {r.EventName ?? r.Event.ToString()}: plays one sound now, so how it plays was not set");
+                    continue;
+                }
+                var e = EventPlayback.Apply(bank, r.Event, r.EventName, r.Template, r.Rule);
+                played.Add(e);
+                log.Add($"  {r.EventName ?? r.Event.ToString()}: {e.Rule.Said()}");
+            }
+            foreach (var h in had.Where(h => wanted.All(r => r.Template != h.Template) && EventPlayback.ContainerOf(bank, h.Template) is not null))
+            {
+                played.Add(EventPlayback.Apply(bank, h.Event, h.EventName, h.Template, h.Rule));
+                log.Add($"  {h.EventName ?? h.Event.ToString()}: plays as the open mod set it");
+            }
+            EventPlayback.Note(manifest, played);
             LayerManifest.Write(bank, manifest, [.. kept, .. entries], bp, session.Bank(bp)?.Read());
 
             // Read back as the game will: every event ends in its layer's Play, and that plays it,
@@ -355,7 +451,11 @@ public static class LayerBuild
             var named = LayerManifest.Entries(LayerManifest.Read(check)).Select(e => e.MediaId).ToHashSet();
             foreach (var e in entries)
             {
-                var ok = check.Nodes.GetValueOrDefault(e.EventId) is HierarchyEvent ev && ev.EventActionIds.Contains(e.PlayId) &&
+                var ok = check.Nodes.GetValueOrDefault(e.EventId) is HierarchyEvent ev &&
+                         (e.Alternative ? check.Nodes.GetValueOrDefault(e.Container) is HierarchyRandomSequenceContainer rc && rc.ChildIds.Contains(e.SoundId) &&
+                                          ev.EventActionIds.Any(a => check.Nodes.GetValueOrDefault(a) is HierarchyEventAction { EventActionType: EAkActionType.Play } p &&
+                                                                     p.ReferencedId == e.Container)
+                                        : ev.EventActionIds.Contains(e.PlayId)) &&
                          check.Nodes.ContainsKey(e.SoundId) && check.Media.Any(m => m.Id == e.MediaId) && named.Contains(e.MediaId);
                 if (!ok) throw new InvalidDataException($"{bp}: the added sound on {e.EventName ?? e.EventId.ToString()} did not read back");
             }
@@ -368,7 +468,8 @@ public static class LayerBuild
     }
 
     /// <summary>What putting an old mod's layers back onto a patched bank came to.</summary>
-    public sealed record Readded(byte[] Bytes, List<string> Log, int Added, int Refused);
+    /// <param name="Renamed">an added Sound's old id to the one it was put back under, where they differ</param>
+    public sealed record Readded(byte[] Bytes, List<string> Log, int Added, int Refused, IReadOnlyDictionary<uint, uint> Renamed = null);
 
     /// <summary>
     /// For an update after a game patch: layers taken out of the old mod's bank, added again to
@@ -401,7 +502,8 @@ public static class LayerBuild
         var manifest = LayerManifest.Read(bank);
         var entries = new List<LayerManifest.Entry>();
         int added = 0, refused = 0;
-        foreach (var t in layers)
+        var renamed = new Dictionary<uint, uint>();
+        foreach (var t in layers.OrderBy(t => t.Entry.Alternative))
         {
             var e = t.Entry;
             var what = e.EventName ?? e.EventId.ToString();
@@ -411,6 +513,19 @@ public static class LayerBuild
             if (ev is null) { log.Add(Refuse(why)); continue; }
             var how = moved ? $" (on {eventName(ev.Value) ?? ev.Value.ToString()}, the one event that now plays the Sound it copies)" : "";
             var name = NameFor(bank, e.Name.Length > 0 ? e.Name : $"{what}/{e.MediaId}", mediaTaken);
+            if (EventLayer.Ids.For(name).SoundId != e.SoundId) renamed[e.SoundId] = EventLayer.Ids.For(name).SoundId;
+            if (e.Alternative)
+            {
+                try
+                {
+                    var alt = EventAlternative.Add(bank, ev.Value, t.Wem, EventLayer.Ids.For(name), EventAlternative.TemplateIn(null, bank, game));
+                    entries.Add(LayerManifest.Of(name, moved ? eventName(ev.Value) : e.EventName, ev.Value, alt));
+                    added++;
+                    log.Add($"  ALTERNATIVE on {what}: put back{how}");
+                }
+                catch (InvalidDataException ex) { log.Add(Refuse(ex.Message)); }
+                continue;
+            }
             // A layer an older version made from a Sound the game has muted copies what is heard instead.
             var template = Heard(bank, ev.Value, e.Template, out var note);
             if (template is null) { log.Add(Refuse(note)); continue; }
@@ -434,6 +549,6 @@ public static class LayerBuild
         }
         if (added == 0) return new Readded(null, log, 0, refused);
         LayerManifest.Write(bank, manifest, entries, bankPath, game);
-        return new Readded(bank.Write(), log, added, refused);
+        return new Readded(bank.Write(), log, added, refused, renamed);
     }
 }

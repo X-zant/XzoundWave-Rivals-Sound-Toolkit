@@ -65,6 +65,12 @@ public static class EnvCheck
                 $"instead of the x64 one.\n\nInstall the x64 build from:\n{DownloadUrl}",
                 Fatal: true));
 
+        if (AppFiles.Missing() is { Count: > 0 } missing)
+            problems.Add(new Problem(
+                "Part of XzoundWave cannot be read",
+                AppFiles.LibraryAdvice + "\n\n" + string.Join("\n", missing.Take(5)),
+                Fatal: false));
+
         // vgmstream is a native binary we unpack and run. Existing is not enough: a
         // missing Visual C++ runtime or an antivirus quarantine leaves the file sitting
         // there and playback silently doing nothing. It also decodes every import that
@@ -125,9 +131,12 @@ public static class EnvCheck
     /// tester whose machine reported no problems at all still heard nothing. This runs
     /// the whole chain so the two can be told apart.
     /// </summary>
-    public static int PlayTest(uint mediaId)
+    public static int PlayTest(uint mediaId, bool wasapi = false)
     {
         void W(string s) => Console.WriteLine(s);
+#if WINDOWS
+        WaveOutAudio.SkipWaveOut = wasapi;
+#endif
         var settings = Settings.Load();
         settings.AutoDetect();
 
@@ -167,6 +176,9 @@ public static class EnvCheck
         if (!everPlayed) { W("FAIL  the player never started."); return 1; }
         if (preview.IsPlaying) { W($"FAIL  still playing after {elapsed:0.0}s."); return 1; }
 
+#if WINDOWS
+        W($"output        {WaveOutAudio.OpenedOn}");
+#endif
         W($"played        started, ran {elapsed:0.0}s, stopped on its own");
         _ = finished;
         W("");
@@ -194,6 +206,8 @@ public static class EnvCheck
         W($"  process       {(Environment.Is64BitProcess ? "64-bit" : "32-BIT")}");
         W($"  os            {RuntimeInformation.OSDescription}");
         W($"  app data      {Settings.AppDataDir}");
+        ReportProgram(W);
+        ReportGame(W);
 
         var vgmPath = Bundled.EnsureVgmstream(out var vgmError);
         W($"  vgmstream     {(vgmPath is not null ? vgmPath : "NOT AVAILABLE: " + vgmError)}");
@@ -228,7 +242,62 @@ public static class EnvCheck
             W($"{(p.Fatal ? "BLOCKING" : "warning ")}  {p.Title}");
             foreach (var line in p.Detail.Split('\n')) W("          " + line.TrimEnd());
         }
+
+        if (Trouble.Recent() is { Count: > 0 } recent)
+        {
+            W("");
+            W("errors since XzoundWave was opened:");
+            foreach (var e in recent)
+                foreach (var line in e.Split('\n')) W("  " + line.TrimEnd());
+        }
         return sb.ToString();
+    }
+
+    /// <summary>Where the program runs from, and whether all of it can be read from there.</summary>
+    private static void ReportProgram(Action<string> W)
+    {
+        var at = AppFiles.ProgramPath;
+        W($"  program       {at}");
+        try
+        {
+            var file = new FileInfo(at);
+            W($"                {(file.Exists ? $"{file.Length:N0} B" : "NOT THERE ANY MORE: moved, renamed or removed while open")}");
+            var notes = new List<string>();
+            if (OperatingSystem.IsWindows())
+            {
+                if (at.StartsWith(@"\\", StringComparison.Ordinal)) notes.Add("on a network share");
+                else if (new DriveInfo(Path.GetPathRoot(at)).DriveType is var kind and not DriveType.Fixed) notes.Add($"on a {kind} drive");
+                if (file.Exists && (file.Attributes & (FileAttributes.Offline | FileAttributes.ReparsePoint)) != 0) notes.Add("kept online by a sync program");
+            }
+            if (at.Contains("OneDrive", StringComparison.OrdinalIgnoreCase)) notes.Add("in a OneDrive folder");
+            if (at.StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase)) notes.Add("in the temp folder, as when started from inside a zip");
+            if (notes.Count > 0) W("                " + string.Join(", ", notes));
+        }
+        catch (Exception ex) { W("                cannot be looked at: " + ex.Message); }
+
+        var missing = AppFiles.Missing();
+        W($"  libraries     {AppFiles.Loaded} loaded{(missing.Count == 0 ? "" : $", {missing.Count} NOT READABLE")}");
+        foreach (var m in missing) W("                " + m);
+    }
+
+    /// <summary>What loading the game depends on. Whether a key is set, never the key.</summary>
+    private static void ReportGame(Action<string> W)
+    {
+        try
+        {
+            var s = Settings.Load();
+            if (string.IsNullOrWhiteSpace(s.PaksDir)) W("  game          no Paks folder set");
+            else if (!Directory.Exists(s.PaksDir)) W($"  game          FOLDER NOT FOUND: {s.PaksDir}");
+            else
+            {
+                W($"  game          {s.PaksDir}");
+                W($"                {Directory.GetFiles(s.PaksDir, "*.pak").Length} .pak, {Directory.GetFiles(s.PaksDir, "*.utoc").Length} .utoc, {Directory.GetFiles(s.PaksDir, "*.ucas").Length} .ucas");
+            }
+            W($"  AES key       {(string.IsNullOrWhiteSpace(s.AesKey) ? "NOT SET" : "set")}");
+            W($"  mappings      {(string.IsNullOrWhiteSpace(s.UsmapPath) ? "NOT SET" : File.Exists(s.UsmapPath) ? $"{Path.GetFileName(s.UsmapPath)}, {new FileInfo(s.UsmapPath).Length:N0} B, {File.GetLastWriteTime(s.UsmapPath):yyyy-MM-dd}" : "FILE NOT FOUND: " + s.UsmapPath)}");
+            W($"  language      {s.Language}");
+        }
+        catch (Exception ex) { W("  game          settings cannot be read: " + ex.Message); }
     }
 
     /// <summary>

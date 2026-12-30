@@ -115,6 +115,16 @@ public static class ModUpdate
     /// <summary>The same walk without copying out the embedded media, for a pass over every bank.</summary>
     public static Shape ReadStructure(byte[] bnk) => Read(bnk, withMedia: false);
 
+    /// <summary>One medium's bytes as a bank holds them, or null.</summary>
+    public static byte[] MediaIn(byte[] bnk, uint media)
+    {
+        var sections = BnkBuilder.ReadSections(bnk);
+        var didx = sections.FirstOrDefault(s => s.Tag == "DIDX");
+        var data = sections.FirstOrDefault(s => s.Tag == "DATA");
+        return didx is null || data is null || BnkBuilder.ReadDidx(didx.Body).FirstOrDefault(m => m.Id == media) is not { } e
+            ? null : data.Body.AsSpan((int)e.Offset, (int)e.Size).ToArray();
+    }
+
     /// <param name="withMedia">
     /// False to skip copying out the embedded media, for a walk that only needs to know
     /// which Sounds play what across every bank in the game.
@@ -2180,18 +2190,22 @@ public static class ModUpdate
             // on the Sound each one copied.
             var modBytes = bank.Bytes;
             List<LayerManifest.Taken> layersTaken = [];
+            List<EventPlayback.Entry> rulesTaken = [];
             if (BnkBuilder.ReadSections(bank.Bytes).Any(s => s.Tag == VoiceLineBuilder.ManifestTag))
             {
                 try
                 {
                     var hb = HircBank.Parse(bank.Name, bank.Bytes);
-                    layersTaken = LayerManifest.TakeOut(hb, LayerManifest.Read(hb));
-                    if (layersTaken.Count > 0) modBytes = hb.Write();
+                    var hbManifest = LayerManifest.Read(hb);
+                    rulesTaken = EventPlayback.TakeOff(hb, hbManifest);
+                    layersTaken = LayerManifest.TakeOut(hb, hbManifest);
+                    if (layersTaken.Count + rulesTaken.Count > 0) modBytes = hb.Write();
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     // A bank the typed reader cannot take apart goes to the rebase as it is.
                     layersTaken = [];
+                    rulesTaken = [];
                 }
             }
 
@@ -2258,6 +2272,50 @@ public static class ModUpdate
                 layersNotPutBack += readded.Refused;
             }
 
+            // How the mod's events play, now that every sound of theirs is back.
+            var ruleLines = new List<string>();
+            if (rulesTaken.Count > 0)
+            {
+                var dest = Path.Combine(outRoot, gamePath.Replace('/', Path.DirectorySeparatorChar));
+                byte[] with = null;
+                try
+                {
+                    with = EventPlayback.Restore(written.BankPath is not null ? File.ReadAllBytes(Path.Combine(outRoot, written.BankPath)) : current,
+                                                 current, gamePath, rulesTaken, readded?.Renamed ?? new Dictionary<uint, uint>(), ruleLines);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException) { ruleLines.Add($"  HOW EVENTS PLAY: NOT set, {ex.Message}"); }
+                if (with is not null)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                    File.WriteAllBytes(dest, with);
+                    var rel = Path.GetRelativePath(outRoot, dest);
+                    if (written.BankPath is null) { outputs.Add(rel); banks++; }
+                    written = written with { BankPath = rel, BankBytes = with.Length };
+                }
+            }
+
+            // The levels the mod set, onto the same Sounds of the patched bank.
+            var levels = LayerManifest.LevelsIn(bank.Bytes);
+            var levelLine = "";
+            if (levels.Count > 0)
+            {
+                var dest = Path.Combine(outRoot, gamePath.Replace('/', Path.DirectorySeparatorChar));
+                var now = written.BankPath is not null ? File.ReadAllBytes(Path.Combine(outRoot, written.BankPath)) : current;
+                var gone = 0;
+                byte[] with = null;
+                try { with = SoundLevels.Restore(now, current, gamePath, levels, out gone); }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException) { gone = levels.Count; }
+                if (with is not null)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                    File.WriteAllBytes(dest, with);
+                    var rel = Path.GetRelativePath(outRoot, dest);
+                    if (written.BankPath is null) { outputs.Add(rel); banks++; }
+                    written = written with { BankPath = rel, BankBytes = with.Length };
+                }
+                levelLine = $"  VOLUMES  {levels.Count - gone} set as the mod had them" + (gone > 0 ? $", {gone} not: the game no longer has those sounds" : "");
+            }
+
             // Names from the game's own rows for this bank, so a carried medium reads as the
             // line it is rather than a number. A bank the catalogue cannot name still reports.
             var rows = new Dictionary<uint, SoundRow>();
@@ -2298,6 +2356,8 @@ public static class ModUpdate
                                      gamePath, current.Length, plan, written, Name, session.EventName,
                                      id => session.LooseMedia(id, language) is not null, audit));
             foreach (var line in readded?.Log ?? []) sections.AppendLine(line);
+            foreach (var line in ruleLines) sections.AppendLine(line);
+            if (levelLine.Length > 0) sections.AppendLine(levelLine);
             sections.AppendLine();
 
             summary.Add($"  {bank.Name,-24} carried {plan.Carried.Count}" +

@@ -32,7 +32,7 @@ public static class CategoryProbe
         W("table: " + hit);
 
         var pkg = hit[..^".uasset".Length];
-        var dt = session.Provider.LoadPackageObject<UDataTable>(pkg + "." + Path.GetFileName(pkg));
+        var dt = session.LoadObject<UDataTable>(pkg + "." + Path.GetFileName(pkg));
 
         // What columns does a row actually carry? If a translated category exists at
         // all, it is most likely a sibling field we are simply not reading.

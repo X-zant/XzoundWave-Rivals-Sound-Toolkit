@@ -199,7 +199,7 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
-            Say($"{what} failed: {ex.Message}");
+            Say($"{what} failed: {Trouble.Of(ex)}");
             return default;
         }
     }

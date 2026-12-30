@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using CUE4Parse.UE4.Wwise;
 using CUE4Parse.UE4.Wwise.Enums;
+using CUE4Parse.UE4.Wwise.Enums.Flags;
 using CUE4Parse.UE4.Wwise.Objects;
 using CUE4Parse.UE4.Wwise.Objects.Actions;
 using CUE4Parse.UE4.Wwise.Objects.HIRC;
@@ -78,19 +79,31 @@ public static class HircLayout
     /// bundle and the block read back as the object's own reader parsed them and the block is the six
     /// bytes <see cref="HircWriter.AdvSettings"/> writes back exactly; a block that reads two ways is refused.
     /// </summary>
-    public static AdvSpan Adv(byte[] body, BaseSpan span, uint version)
+    public static AdvSpan Adv(byte[] body, BaseSpan span, uint version) => Blocks(body, span, version).Adv;
+
+    /// <summary>
+    /// The property bundle wherever it is, an empty one included: placed by the blocks that follow it
+    /// (positioning, aux sends, the playback limit), which have to read back too.
+    /// </summary>
+    public static PropsSpan Bundle(byte[] body, BaseSpan span, uint version) => Blocks(body, span, version).Props;
+
+    private static (PropsSpan Props, AdvSpan Adv) Blocks(byte[] body, BaseSpan span, uint version)
     {
+        PropsSpan bundle = null;
         var want = span.Parsed.AdvSettingsParams;
         AdvSpan found = null;
         for (var at = span.ParentAt + 4; at <= span.ParentAt + 8 && at < span.End; at++)
         {
-            int advAt;
+            int advAt, bundleEnd;
             AkAdvSettingsParams adv;
+            AkPropBundle props;
             try
             {
                 var ar = HircBank.Archive(body, version);
                 ar.Position = at;
-                if (!SameBundle(new AkPropBundle(ar), span.Parsed.PropBundle)) continue;
+                props = new AkPropBundle(ar);
+                if (!SameBundle(props, span.Parsed.PropBundle)) continue;
+                bundleEnd = (int)ar.Position;
                 _ = new AkPositioningParams(ar);
                 _ = new AkAuxParams(ar);
                 advAt = (int)ar.Position;
@@ -105,9 +118,15 @@ public static class HircLayout
                 continue;
             Check(found is null || found.At == advAt, "the playback-limit block reads one way");
             found = new AdvSpan(advAt, adv);
+            // The writer has to give the bundle's bytes back before any property in it is changed.
+            if (HircWriter.PropBundle(props.Props, props.PropRanges).AsSpan().SequenceEqual(body.AsSpan(at, bundleEnd - at)))
+            {
+                Check(bundle is null, "the property bundle reads one way");
+                bundle = new PropsSpan(at, bundleEnd, props);
+            }
         }
-        Check(found is not null, "the playback-limit block is where its reader puts it");
-        return found;
+        Check(found is not null && bundle is not null, "the playback-limit block is where its reader puts it");
+        return (bundle, found);
     }
 
     public static PropsSpan Props(byte[] body, BaseSpan span, uint version)
@@ -189,6 +208,7 @@ public static class HircLayout
     public static ContainerSpan RandomContainer(byte[] body, uint version)
     {
         var parsed = (HierarchyRandomSequenceContainer)HircBank.ReadExact(EAKBKHircType.RandomSequenceContainer, body, version, "container");
+        Check(version > 89, $"the container's own fields for version {version}");
         var b = Base(body, 4, version);
         var kids = parsed.ChildIds ?? [];
         Check(kids.Length > 0, "a container with children");
@@ -196,7 +216,7 @@ public static class HircLayout
         for (var at = b.End; at + 4 + kids.Length * 4 <= body.Length && childrenAt < 0; at++)
             if (U32(body, at) == kids.Length && kids.Select((k, i) => U32(body, at + 4 + i * 4) == k).All(x => x))
                 childrenAt = at;
-        Check(childrenAt >= 0, "AkChildren in the container");
+        Check(childrenAt == b.End + HircWriter.ContainerFields.Size, "AkChildren after the container's own fields");
         var playlistAt = childrenAt + 4 + kids.Length * 4;
         var items = parsed.Playlist ?? [];
         Check(playlistAt + 2 <= body.Length && BinaryPrimitives.ReadUInt16LittleEndian(body.AsSpan(playlistAt)) == items.Length &&
@@ -269,7 +289,8 @@ public static class HircWriter
     /// sounds are not counted by a limit above it (a voice mixer's one-sound-per-character); the rest of
     /// its playback-limit block stays the template's</param>
     public static void Base(BinaryWriter w, byte[] template, HircLayout.BaseSpan span, uint version,
-                            uint? directParentId = null, IReadOnlySet<byte> dropProps = null, bool ignoreParentLimit = false)
+                            uint? directParentId = null, IReadOnlySet<byte> dropProps = null, bool ignoreParentLimit = false,
+                            float? volume = null)
     {
         var b = span.Parsed;
         w.Write(b.OverrideFx);
@@ -301,6 +322,15 @@ public static class HircWriter
             patches.Add((props.At, props.End,
                          PropBundle([.. props.Parsed.Props.Where(p => !dropProps.Contains(p.Id))],
                                     [.. (props.Parsed.PropRanges ?? []).Where(p => !dropProps.Contains(p.Id))])));
+        if (volume is { } db)
+        {
+            if (dropProps is { Count: > 0 }) throw new NotSupportedException("a level and dropped properties in one copy");
+            var at = HircLayout.Bundle(template, span, version);
+            // The bundle keeps its order, lowest id first, and Volume is the lowest there is.
+            var rest = at.Parsed.Props.Where(p => p.Id != VolumeProp);
+            AkProp[] own = Math.Abs(db) < 0.005f ? [] : [new AkProp(VolumeProp, new AkUnionValue { f32 = db })];
+            patches.Add((at.At, at.End, PropBundle([.. own, .. rest], at.Parsed.PropRanges)));
+        }
         if (ignoreParentLimit)
         {
             var adv = HircLayout.Adv(template, span, version);
@@ -316,6 +346,9 @@ public static class HircWriter
         }
         w.Write(template, pos, span.End - pos);
     }
+
+    /// <summary>The property id of a node's Volume, in dB (EAkPropID.Volume).</summary>
+    public const byte VolumeProp = (byte)EAkPropID.Volume;
 
     /// <summary>The playback-limit flag bit "ignore the parent's max instances" (wwiser's bIgnoreParentMaxNumInst).</summary>
     public const byte IgnoreParentMaxNumInst = 0x08;
@@ -357,7 +390,8 @@ public static class HircWriter
     /// </summary>
     public static byte[] Sound(byte[] template, HircLayout.SoundSpan span, uint version, uint id,
                                EAKBKSourceType sourceType, uint sourceId, uint inMemoryMediaSize, byte sourceFlags,
-                               uint? directParentId = null, IReadOnlySet<byte> dropProps = null, bool ignoreParentLimit = false)
+                               uint? directParentId = null, IReadOnlySet<byte> dropProps = null, bool ignoreParentLimit = false,
+                               float? volume = null)
     {
         var s = span.Parsed.Source;
         using var ms = new MemoryStream();
@@ -369,32 +403,48 @@ public static class HircWriter
         w.Write(inMemoryMediaSize);
         w.Write(sourceFlags);
         if (s.HasPluginParams) w.Write(template, span.PluginParamsAt, span.SourceEnd - span.PluginParamsAt);
-        Base(w, template, span.Base, version, directParentId, dropProps, ignoreParentLimit);
+        Base(w, template, span.Base, version, directParentId, dropProps, ignoreParentLimit, volume);
         w.Flush();
         return ms.ToArray();
     }
 
     /// <summary>The template Sound written back from its own parsed values.</summary>
-    public static byte[] SoundAsIs(byte[] template, HircLayout.SoundSpan span, uint version)
+    /// <param name="volume">its Volume in dB, when that is to change</param>
+    public static byte[] SoundAsIs(byte[] template, HircLayout.SoundSpan span, uint version, float? volume = null)
     {
         var s = span.Parsed.Source;
-        return Sound(template, span, version, span.Parsed.Id, s.SourceType, s.SourceId, s.InMemoryMediaSize, (byte)s.BankSourceFlags);
+        return Sound(template, span, version, span.Parsed.Id, s.SourceType, s.SourceId, s.InMemoryMediaSize, (byte)s.BankSourceFlags, volume: volume);
     }
 
-    /// <summary>CAkActorMixer: id, BaseHierarchy, AkChildren.</summary>
+    /// <summary>A random/sequence container's own fields, between its BaseHierarchy and its children.</summary>
+    public sealed record ContainerFields(ushort Loops, ushort LoopMin, ushort LoopMax, float Time, float TimeMin, float TimeMax,
+                                         ushort Avoid, EAkTransitionMode Transition, EAkRandomMode Random, EAkContainerMode Mode,
+                                         EPlayListFlags Flags)
+    {
+        public const int Size = 3 * 2 + 3 * 4 + 2 + 4;
+
+        public static ContainerFields Of(HierarchyRandomSequenceContainer c) =>
+            new(c.LoopCount, c.LoopModMin ?? 0, c.LoopModMax ?? 0, c.TransitionTime ?? 0, c.TransitionTimeModMin ?? 0, c.TransitionTimeModMax ?? 0,
+                c.AvoidRepeatCount, c.TransitionMode, c.RandomMode, c.Mode, c.PlaylistFlags);
+    }
+
     /// <summary>
-    /// CAkRanSeqCntr with a chosen id, children and playlist: the BaseHierarchy and the container's
-    /// own fields as the template has them, so the copy plays, sends and loops exactly as it does.
+    /// CAkRanSeqCntr with a chosen id, children and playlist: the BaseHierarchy as the template has
+    /// it, and the container's own fields too unless <paramref name="fields"/> gives others.
     /// </summary>
     public static byte[] RandomContainer(byte[] template, HircLayout.ContainerSpan span, uint version, uint id,
                                          IReadOnlyList<uint> childIds, IReadOnlyList<(uint Id, int Weight)> playlist,
-                                         bool ignoreParentLimit = false)
+                                         bool ignoreParentLimit = false, uint? directParentId = null, ContainerFields fields = null)
     {
         using var ms = new MemoryStream();
         using var w = new BinaryWriter(ms);
         w.Write(id);
-        Base(w, template, span.Base, version, ignoreParentLimit: ignoreParentLimit);
-        w.Write(template, span.Base.End, span.ChildrenAt - span.Base.End);
+        Base(w, template, span.Base, version, directParentId, ignoreParentLimit: ignoreParentLimit);
+        var f = fields ?? ContainerFields.Of(span.Parsed);
+        w.Write(f.Loops); w.Write(f.LoopMin); w.Write(f.LoopMax);
+        w.Write(f.Time); w.Write(f.TimeMin); w.Write(f.TimeMax);
+        w.Write(f.Avoid);
+        w.Write((byte)f.Transition); w.Write((byte)f.Random); w.Write((byte)f.Mode); w.Write((byte)f.Flags);
         w.Write((uint)childIds.Count);
         foreach (var c in childIds) w.Write(c);
         w.Write((ushort)playlist.Count);
@@ -403,6 +453,7 @@ public static class HircWriter
         return ms.ToArray();
     }
 
+    /// <summary>CAkActorMixer: id, BaseHierarchy, AkChildren.</summary>
     public static byte[] Mixer(byte[] template, HircLayout.MixerSpan span, uint version, uint[] childIds)
     {
         using var ms = new MemoryStream();

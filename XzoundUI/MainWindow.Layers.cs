@@ -163,11 +163,104 @@ public partial class MainWindow
             ". Build mod puts it in; it is listed under \"Added sounds\" in the tree.");
     }
 
+    /// <summary>The render harness: right-click › Add as an alternative… with the file given.</summary>
+    internal Task AddAlternativeForShot(string audio) => AddAlternativeAsync(audio);
+
+    /// <summary>
+    /// Right-click › Add as an alternative…: a file of the author's that the event plays instead of
+    /// the row's sound some of the time (<see cref="EventAlternative"/>).
+    /// </summary>
+    private async Task AddAlternativeAsync(string audioForShot = null)
+    {
+        if (Session?.Provider is null) { Say("load the game first."); return; }
+        if (SelectedRows.Count != 1 || CurrentRow is not { } row)
+        {
+            Say("select the one sound the new one should take turns with.");
+            return;
+        }
+        await AddAlternativeTo(row, audioForShot);
+    }
+
+    /// <summary>An alternative on the event a row names; asks for the file when none is given.</summary>
+    internal async Task AddAlternativeTo(SoundRow row, string audioForShot)
+    {
+        if (IsProjectRow(row)) { Say("pick one of the game's sounds: the new one stands in for it some of the time."); return; }
+        var bp = GameBankPathFor(row.Bank);
+        if (bp is null) { Say($"{row.Bank} is not a .bnk this game has."); return; }
+        var what = row.EventName ?? row.EventHash.ToString();
+        var session = Session;
+        var baseBanks = BuildModBase();
+
+        // Asked of the bank before a file is asked for, as for an added sound.
+        var plan = await Working($"reading {what}", () =>
+        {
+            var bytes = baseBanks.Read(session, bp) ?? throw new InvalidDataException($"{bp} cannot be read");
+            var bank = HircBank.Parse(Path.GetFileName(bp), bytes);
+            if (!bank.Write().AsSpan().SequenceEqual(bytes))
+                throw new InvalidDataException($"{Path.GetFileName(bp)} does not read back as it was, so nothing can be added to it");
+            var target = TargetOf(session, bank, row.EventHash, row.MediaId, out var ev, out var why);
+            var evName = ev == row.EventHash ? row.EventName : session.EventName(ev);
+            if (target is null) return (Event: ev, Name: evName, Anchor: (uint?)null, Why: why, Bank: (HircBank)null);
+            // A dry run on a copy, so an event this cannot change is refused now, not at build time.
+            var template = EventAlternative.TemplateIn(session, bank);
+            EventAlternative.Add(HircBank.Parse("dry run", bytes), ev, new byte[64], EventLayer.Ids.For("dry run"), template);
+            // What the alternative is anchored on in the project: the game's Sound (also when an open
+            // mod has already put it in a container), or the game's container.
+            return (Event: ev, Name: evName, Anchor: (uint?)AnchorOf(bank, target.Value), Why: (string)null, Bank: bank);
+        });
+        if (plan.Bank is null && plan.Why is null && plan.Anchor is null && plan.Event == 0) return;   // Working has already said why
+        var on = plan.Name ?? plan.Event.ToString();
+        var moved = plan.Event != row.EventHash ? $" ({what}, which names this row, plays nothing an alternative can go beside; {on} plays this row's sound)" : "";
+        if (plan.Anchor is null) { Say($"can't add an alternative to {on}{moved}: {plan.Why}."); return; }
+
+        var path = audioForShot ?? (await PickFiles($"Alternative to {on}", "Audio",
+                                                    [.. AudioDecode.Extensions.Select(e => "*" + e)])).FirstOrDefault();
+        if (path is null) return;
+        var name = Path.GetFileName(path);
+        var data = await Working($"reading {name}", () =>
+        {
+            var bytes = PendingWem.ToWemBytes(path, out var why, out var converted);
+            return (bytes, why, converted);
+        });
+        if (data.bytes is null)
+        {
+            if (data.why is not null) Say(data.why);
+            return;
+        }
+
+        var taken = _project.Layers.Select(l => l.MediaId)
+                            .Concat(_project.VoiceLines.Select(l => l.MediaId))
+                            .Concat(_pending.Select(p => p.MediaId)).ToHashSet();
+        var layer = new ProjectLayer
+        {
+            Bank = bp,
+            Event = plan.Event,
+            EventName = plan.Name,
+            Template = plan.Anchor.Value,
+            Alternative = true,
+            Name = LayerBuild.NameFor(plan.Bank, $"{on}/alt/{Path.GetFileNameWithoutExtension(path)}",
+                                      id => taken.Contains(id) || session.MediaBank.ContainsKey(id) || session.LooseMedia(id) is not null),
+        };
+        layer.MediaId = layer.Ids.MediaId;
+        _project.Layers.Add(layer);
+        _pending.Add(PendingWem.ForMedia(layer.MediaId, path, data.bytes, $"alternative on {on}", data.converted));
+        MarkStagedRows();
+        LayersChanged();
+        Say($"{name} added as an alternative on {on}{moved}. Build mod puts it in. Right-click › How this event plays… sets how often " +
+            "each is heard, their order and more; it is listed under \"Added sounds\" in the tree.");
+    }
+
     /// <summary>Take the selected added sounds out of the project, and their staged audio with them.</summary>
     private void RemoveLayers()
     {
         var picked = SelectedRows.Where(IsAddedRow).Select(r => r.MediaId).ToHashSet();
         if (picked.Count == 0) { Say("select an added sound under \"Added sounds\" first."); return; }
+        RemoveLayers(picked);
+    }
+
+    internal void RemoveLayers(HashSet<uint> picked)
+    {
+        DropFromRules(_project.Layers.Where(l => picked.Contains(l.MediaId)).Select(l => l.Ids.SoundId).ToHashSet());
         var n = _project.Layers.RemoveAll(l => picked.Contains(l.MediaId));
         foreach (var p in _pending.Where(p => picked.Contains(p.MediaId)).ToList()) _pending.Remove(p);
         // Its note goes with it: left behind under an id nothing plays any more, it would read as a
@@ -222,7 +315,7 @@ public partial class MainWindow
                 MediaId = l.MediaId,
                 Subtitle = staged?.FileName ?? "(no audio: drop a file on this row)",
                 Seconds = staged?.Seconds,
-                Category = l.Stops ? "added; stops where the game stops what it copies" : "added; plays to the end",
+                Category = l.Alternative ? "added; one of the event's sounds" : l.Stops ? "added; stops where the game stops what it copies" : "added; plays to the end",
                 Origin = AddedOrigin,
             });
         }
@@ -241,7 +334,8 @@ public partial class MainWindow
     private async Task<string> AddLayersToBuild(string outRoot, string work, List<string> outputs, bool freshLog)
     {
         var layers = _project.Layers.ToList();
-        if (layers.Count == 0) return "";
+        var rules = _project.Playbacks.ToList();
+        if (layers.Count + rules.Count == 0) return "";
         var silent = layers.Where(l => !_pending.Any(p => p.MediaId == l.MediaId)).ToList();
         if (silent.Count > 0)
         {
@@ -252,10 +346,11 @@ public partial class MainWindow
         var audio = _pending.Where(p => layers.Any(l => l.MediaId == p.MediaId)).ToDictionary(p => p.MediaId);
         var session = Session;
         var baseBanks = BuildModBase();
-        var result = await Working($"adding {layers.Count} sound(s) to their events",
-            () => LayerBuild.Apply(session, layers,
+        var languages = _project.VoiceLanguages.ToList();
+        var result = await Working(layers.Count > 0 ? $"adding {layers.Count} sound(s) to their events" : "setting how events play",
+            () => LayerBuild.Apply(session, VoiceLanguages.Spread(session, layers, languages),
                                    id => audio.TryGetValue(id, out var p) ? p.Payload ?? File.ReadAllBytes(p.FullPath) : null,
-                                   work, baseBanks));
+                                   work, baseBanks, VoiceLanguages.Spread(session, rules, languages)));
         if (result is null) return null;   // Working has already said why
         foreach (var o in result.Outputs)
             if (!outputs.Contains(o, StringComparer.OrdinalIgnoreCase)) outputs.Add(o);
@@ -264,6 +359,6 @@ public partial class MainWindow
             var log = Path.Combine(outRoot, "build-log.txt");
             if (freshLog) File.WriteAllLines(log, result.Log); else File.AppendAllLines(log, result.Log);
         }
-        return $"{layers.Count} added sound(s). ";
+        return (layers.Count > 0 ? $"{layers.Count} added sound(s). " : "") + (rules.Count > 0 ? $"{rules.Count} event(s) play as you set them. " : "");
     }
 }

@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.LogicalTree;
 using Avalonia.Media;
@@ -7,10 +8,10 @@ using Avalonia.Threading;
 namespace MRAudioKit.UI;
 
 /// <summary>
-/// New voice lines: which trigger a line answers, under which condition, what its subtitle
-/// says and who hears it. That is all this window holds. A line's audio is a staged file like
-/// any other, on the line's own slot under "New lines" in the main window, and it is previewed,
-/// levelled and built there -- this window only says whether it has one.
+/// A hero's voice lines by the moment they are said at: the game's own, to hear and replace,
+/// and the project's new ones beside them, with when each plays, what its subtitle says and who
+/// hears it. Audio given to a line here is a staged file like any other, the same as staging it
+/// in the main window, which is also where the mod is built.
 ///
 /// Every edit goes straight into the project (<see cref="Project.VoiceLines"/>) and is
 /// reported to the main window, which keeps its "New lines" node and its dirty flag current.
@@ -33,15 +34,21 @@ public partial class VoiceLinesWindow : Window
     private readonly Dictionary<string, bool> _healsByHealth = [];
     private readonly Dictionary<string, Dictionary<int, VoiceTriggers.Row>> _rows = [];
 
-    private VoiceSet _set;                        // the top bar's set; null: all of them
+    private VoiceSet _set;                        // the top bar's set; null: all of them, or _speaker
+    private List<VoiceSpeaker> _speakers = [];    // announcers, map voices, bosses: read in the background
+    private VoiceSpeaker _speaker;                // the top bar's pick when it is one of those
+    private string _category;                     // the side list's pick for a speaker; null: every line
     private string _item;                         // the top bar's form of that set (its VoiceItem)
     private bool _adding;                         // a line is being added: its id is being read
     private CheckBox _relevantBox;                // the composer's fourth audience
     private VoiceTriggers.Trigger _trigger;       // the side list's trigger; null: all your lines
-    private VoiceLine _line;                      // the line in the composer
+    private object _picked;                       // what the right panel shows: a VoiceLine, GameLine or Group
+    private VoiceLine _line => _picked as VoiceLine;
     private bool _quiet;                          // set while lists are refilled from code
     private readonly Dictionary<VoiceLine, TextBlock> _subtitleCells = [];
     private readonly DispatcherTimer _typing;
+    private VoiceMedia _media;                    // the game's clips, for the voice language in use
+    private readonly Dictionary<string, IReadOnlyDictionary<uint, VoiceMedia.Clip>> _clips = [];   // by hero, once read
 
     private Project Project => _owner.CurrentProject;
     private GameSession Session => _owner.CurrentSession;
@@ -65,34 +72,53 @@ public partial class VoiceLinesWindow : Window
         SetFilter.SelectionChanged += (_, _) =>
         {
             if (_quiet) return;
-            _set = SetFilter.SelectedIndex <= 0 ? null : _sets[SetFilter.SelectedIndex - 1];
+            var at = SetFilter.SelectedIndex - 1;
+            _set = _sets.ElementAtOrDefault(at);
+            _speaker = _speakers.ElementAtOrDefault(at - _sets.Count);
+            _category = null;
             _item = _set?.ItemPackages[0];
+            _picked = null;
             RefreshItemFilter();
             RefreshTriggers();
             RefreshLines();
             RefreshNewButton();
+            Compose();
+            _ = ReadClips();
         };
         ItemFilter.SelectionChanged += (_, _) =>
         {
             if (_quiet || _set is null || ItemFilter.SelectedIndex < 0) return;
             _item = _set.ItemPackages[ItemFilter.SelectedIndex];
             RefreshTriggers();
+            RefreshLines();
             RefreshNewButton();
         };
         Triggers.SelectionChanged += (_, _) =>
         {
             if (_quiet) return;
-            _trigger = (Triggers.SelectedItem as ListBoxItem)?.Tag as VoiceTriggers.Trigger;
+            var tag = (Triggers.SelectedItem as ListBoxItem)?.Tag;
+            if (_speaker is not null) _category = tag as string;
+            else _trigger = tag as VoiceTriggers.Trigger;
             RefreshLines();
             RefreshNewButton();
         };
         Lines.SelectionChanged += (_, _) =>
         {
             if (_quiet) return;
-            _line = (Lines.SelectedItem as ListBoxItem)?.Tag as VoiceLine;
+            _picked = (Lines.SelectedItem as ListBoxItem)?.Tag;
             Compose();
         };
+        Lines.DoubleTapped += (_, _) => { if (_picked is GameLine or SpokenLine or ProjectLayer || _line is { } l && HasAudio(l)) Play(_picked, original: false); };
+        Search.TextChanged += (_, _) => { if (_quiet) return; RefreshTriggers(); RefreshLines(); RefreshNewButton(); };
+        HookDrop();
         BtnNewLine.Click += async (_, _) => await NewLine();
+
+        // Opened on a hero, so there are lines to see: the one of the project's first new line,
+        // or the one picked in the main window.
+        _set = _setByKey.GetValueOrDefault(Project.VoiceLines.FirstOrDefault()?.Set ?? "")
+               ?? _heroes.FirstOrDefault(h => h.HeroId == owner.PickedHero) ?? _heroes.FirstOrDefault(h => h.HeroName != h.HeroId) ?? _heroes.FirstOrDefault();
+        _item = _set?.ItemPackages[0];
+        if (Project.VoiceLines.Count == 0) _trigger = VoiceTriggers.All[0];
 
         RefreshSetFilter();
         RefreshItemFilter();
@@ -100,6 +126,8 @@ public partial class VoiceLinesWindow : Window
         RefreshLines();
         RefreshNewButton();
         Compose();
+        _ = ReadClips();
+        _ = ReadSpeakers();
     }
 
     // ---- called by the main window ----------------------------------------------------------
@@ -108,7 +136,7 @@ public partial class VoiceLinesWindow : Window
     internal void ProjectReplaced()
     {
         _typing.Stop();
-        _line = null;
+        _picked = null;
         RefreshSetFilter();
         RefreshTriggers();
         RefreshLines();
@@ -119,7 +147,7 @@ public partial class VoiceLinesWindow : Window
     internal void AudioChanged()
     {
         RefreshLines();
-        if (_line is not null) Compose();
+        if (_picked is not null) Compose();
     }
 
     // ---- reading a set ----------------------------------------------------------------------
@@ -223,14 +251,19 @@ public partial class VoiceLinesWindow : Window
     private void RefreshSetFilter()
     {
         _quiet = true;
-        var items = new List<string> { "All voice sets" };
+        var items = new List<string> { "Every hero (your lines only)" };
         foreach (var s in _sets)
         {
             var n = Project.VoiceLines.Count(l => l.Set == s.Key);
-            items.Add(n > 0 ? $"{s.Label}   ({n})" : s.Label);
+            items.Add(n > 0 ? $"{s.Label}   ({n} new)" : s.Label);
+        }
+        foreach (var s in _speakers)
+        {
+            var n = s.Lines.Sum(l => AlternativesOf(l).Count);
+            items.Add(n > 0 ? $"{s.Label}   ({n} new)" : s.Label);
         }
         SetFilter.ItemsSource = items;
-        SetFilter.SelectedIndex = _set is null ? 0 : _sets.IndexOf(_set) + 1;
+        SetFilter.SelectedIndex = _speaker is not null ? _sets.Count + _speakers.IndexOf(_speaker) + 1 : _set is null ? 0 : _sets.IndexOf(_set) + 1;
         _quiet = false;
     }
 
@@ -242,55 +275,85 @@ public partial class VoiceLinesWindow : Window
         ItemFilter.IsVisible = many;
         if (many)
         {
-            ItemFilter.ItemsSource = _set.ItemPackages.Select(p => $"{FormName(_set, p)}  ({p[(p.LastIndexOf('/') + 1)..]})").ToList();
+            ItemFilter.ItemsSource = _set.ItemPackages.Select(p => Capital(FormName(_set, p))).ToList();
             ItemFilter.SelectedIndex = Math.Max(0, _set.ItemPackages.ToList().IndexOf(_item));
         }
         _quiet = false;
     }
 
+    private static string Capital(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
+
+    private string Sought => (Search.Text ?? "").Trim();
+
+    private bool Hit(string text) => text is not null && text.Contains(Sought, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Whether a line (what it says, or the group it is in) is one the search asks for.</summary>
+    private bool Hit(VoiceSet set, VoiceTriggers.Trigger t, VoiceTriggers.Entry e) =>
+        Hit(When(set, t, e)) || e.Voices.Any(v => Hit(SubtitleOf(set, v)));
+
     private void RefreshTriggers()
     {
+        if (_speaker is not null) { RefreshCategories(); return; }
         _quiet = true;
         var items = new List<ListBoxItem>();
         var mine = Project.VoiceLines.Where(l => _set is null || l.Set == _set.Key).ToList();
-        items.Add(TriggerItem("All your lines", mine.Count, null, null));
+        items.Add(TriggerItem("Your new lines", 0, mine.Count, null, "The lines this project adds."));
         foreach (var group in VoiceTriggers.All.GroupBy(t => t.Group))
         {
+            var shown = new List<ListBoxItem>();
+            foreach (var t in group)
+            {
+                var yours = mine.Where(l => VoiceTriggers.Of(l) == t).ToList();
+                var entries = _set is null ? [] : EntriesOf(_set, _item, t);
+                if (Sought.Length > 0 && t != _trigger && !Hit(t.Name) && !yours.Any(l => Hit(l.Subtitle)) && !entries.Any(e => Hit(_set, t, e))) continue;
+                if (_set is null && yours.Count == 0) continue;
+                var has = entries.SelectMany(e => e.Voices).Distinct().Count();
+                var unavailable = _set is null ? null : Unavailable(_set, _item, t);
+                shown.Add(TriggerItem(t.Name, has, yours.Count, t,
+                                      unavailable is null ? t.Description : $"{t.Description}\n\nNo new lines here: {unavailable}.",
+                                      faint: unavailable is not null && has == 0));
+            }
+            if (shown.Count == 0) continue;
             items.Add(new ListBoxItem
             {
                 IsEnabled = false,
                 Focusable = false,
-                Padding = new Avalonia.Thickness(8, 10, 8, 2),
-                Content = new TextBlock { Text = group.Key.ToUpperInvariant(), FontSize = 11, Foreground = Palette.Muted },
+                Padding = new Avalonia.Thickness(12, 12, 8, 2),
+                Content = new TextBlock { Text = group.Key, FontSize = 12, FontWeight = FontWeight.SemiBold, Foreground = Palette.Muted },
             });
-            foreach (var t in group)
-                items.Add(TriggerItem(t.Name, mine.Count(l => VoiceTriggers.Of(l) == t), t,
-                                      _set is null ? null : Unavailable(_set, _item, t)));
+            items.AddRange(shown);
         }
         Triggers.Items.Clear();
         foreach (var i in items) Triggers.Items.Add(i);
-        Triggers.SelectedItem = _trigger is null ? items[0] : items.FirstOrDefault(i => i.Tag == _trigger) ?? items[0];
+        var at = _trigger is null ? items[0] : items.FirstOrDefault(i => i.Tag == _trigger);
+        if (at is null) _trigger = null;
+        Triggers.SelectedItem = at ?? items[0];
         _quiet = false;
     }
 
-    private static ListBoxItem TriggerItem(string name, int count, VoiceTriggers.Trigger t, string unavailable)
+    /// <param name="has">how many lines the game has there</param>
+    /// <param name="yours">how many the project adds</param>
+    /// <param name="tag">the moment or category; null for the entry above them all</param>
+    private static ListBoxItem TriggerItem(string name, int has, int yours, object tag, string tip, bool faint = false)
     {
-        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto") };
         grid.Children.Add(new TextBlock
         {
             Text = name,
-            Foreground = unavailable is null ? Palette.Fg : Palette.Muted,
-            FontWeight = t is null ? FontWeight.Bold : FontWeight.Normal,
+            Foreground = faint ? Palette.Muted : Palette.Fg,
+            FontWeight = tag is null ? FontWeight.SemiBold : FontWeight.Normal,
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
-        if (count > 0)
+        void Count(int col, string text, IBrush ink)
         {
-            var c = new TextBlock { Text = count.ToString(), Foreground = Palette.Accent, Margin = new Avalonia.Thickness(8, 0, 0, 0) };
-            Grid.SetColumn(c, 1);
+            var c = new TextBlock { Text = text, Foreground = ink, Margin = new Avalonia.Thickness(8, 0, 0, 0) };
+            Grid.SetColumn(c, col);
             grid.Children.Add(c);
         }
-        var item = new ListBoxItem { Tag = t, Content = grid };
-        ToolTip.SetTip(item, unavailable is null ? t?.Description : $"{t!.Description}\n\nNot for this set: {unavailable}.");
+        if (yours > 0) Count(1, tag is null && has == 0 ? yours.ToString() : $"+{yours}", Palette.TagPurple);
+        if (has > 0) Count(2, has.ToString(), Palette.Muted);
+        var item = new ListBoxItem { Tag = tag, Content = grid };
+        ToolTip.SetTip(item, tip);
         return item;
     }
 
@@ -300,74 +363,344 @@ public partial class VoiceLinesWindow : Window
     /// </param>
     private void RefreshNewButton(bool status = true)
     {
+        if (_speaker is not null)
+        {
+            BtnNewLine.IsVisible = false;
+            if (status) Status.Text = "Drop one audio file on a line to replace it, or several to have them take turns with it.";
+            return;
+        }
         string why = null;
         if (_adding) why = "Adding a line…";
-        else if (_set is null) why = "Pick a voice set at the top first.";
-        else if (_trigger is null) why = "Pick a trigger on the left first.";
-        else if (Unavailable(_set, _item, _trigger) is { } u) why = u + ".";
+        else if (_set is null) why = "Pick a hero at the top to add lines.";
+        else if (_trigger is null) why = "Pick a moment on the left to see its lines and add your own.";
+        else if (Unavailable(_set, _item, _trigger) is { } u) why = $"No new lines here: {u}.";
         BtnNewLine.IsEnabled = why is null;
-        ToolTip.SetTip(BtnNewLine, why ?? $"A new {_trigger!.Name.ToLowerInvariant()} line for {_set!.Label}.");
-        if (status && _line is null) Status.Text = why ?? $"+ New line adds one to {_set!.Label}: {_trigger!.Name}.";
+        BtnNewLine.IsVisible = _trigger is not null;
+        ToolTip.SetTip(BtnNewLine, why ?? $"Add a line of your own for {_set!.Label}: {_trigger!.Name}.");
+        if (status) Status.Text = why ?? "Drop an audio file on a line to replace it, or on a group's heading to add a new line there.";
     }
 
-    // ---- the table of your lines ------------------------------------------------------------
+    // ---- the lines of the picked moment -----------------------------------------------------
+
+    /// <summary>One of the game's own lines, where the list shows it.</summary>
+    internal sealed record GameLine(int VoiceId, VoiceTriggers.Entry Entry, VoiceTriggers.Trigger Trigger);
+
+    /// <summary>The lines the game picks from together: an entry of the moment, or one of the project's own.</summary>
+    internal sealed record Group(string Title, string Target, VoiceTriggers.Entry Entry, int Yours);
+
+    /// <summary>When a group plays, in words: "Against Iron Man", or its keys.</summary>
+    private string When(VoiceSet set, VoiceTriggers.Trigger t, VoiceTriggers.Entry e) => When(set, t, e.Keys, e.Index);
+
+    private string When(VoiceSet set, VoiceTriggers.Trigger t, IReadOnlyDictionary<string, string> keys, int index)
+    {
+        if (t.Shape == VoiceTriggers.Shape.Single) return "Every time";
+        if (t.HeroKey && keys.TryGetValue("HeroID", out var hero))
+        {
+            var who = HeroText(hero, keys.GetValueOrDefault("SculptID") ?? "0", EntriesOf(set, _item ?? set.ItemPackages[0], t));
+            return hero == "0" ? "Anyone else" : who;
+        }
+        var said = keys.Where(Says).Select(k => KeyText(k.Key, k.Value)).ToList();
+        return said.Count > 0 ? Capital(string.Join(", ", said)) : keys.Count > 0 ? "Always" : EntriesOf(set, _item ?? set.ItemPackages[0], t).Count > 1 ? $"Group {index + 1}" : "Every time";
+    }
+
+    /// <summary>A key left at "None" or 0 states no condition.</summary>
+    private static bool Says(KeyValuePair<string, string> key) => key.Value is { Length: > 0 } and not "None" and not "0";
+
+    private string KeyText(string key, string value) => key switch
+    {
+        "AbilityID" or "BelongingAbilityID" or "OwnedAbilityID" => Session.AbilityName(value) ?? $"Ability {value}",
+        "BondID" => $"Team-up {value}",
+        "Stage" => Short(value).ToLowerInvariant() is "activate" ? "when used" : $"stage {Short(value)}",
+        "ConditionTag.TagName" => $"only with {Short(value)}",
+        _ => Short(value),
+    };
 
     private void RefreshLines()
     {
         _quiet = true;
         _subtitleCells.Clear();
         Lines.Items.Clear();
-        var shown = Project.VoiceLines
-            .Where(l => (_set is null || l.Set == _set.Key) && (_trigger is null || VoiceTriggers.Of(l) == _trigger))
-            .ToList();
         ListBoxItem selected = null;
-        foreach (var l in shown)
+        void Add(ListBoxItem item)
         {
-            var item = LineRow(l);
             Lines.Items.Add(item);
-            if (l == _line) selected = item;
+            if (Same(item.Tag, _picked)) selected ??= item;
         }
-        if (shown.Count == 0)
+        if (_speaker is not null) { ListSpoken(Add); Finish(); return; }
+
+        var mine = Project.VoiceLines
+            .Where(l => (_set is null || l.Set == _set.Key) && (_trigger is null || VoiceTriggers.Of(l) == _trigger)).ToList();
+        if (_set is not null && _trigger is { } t)
+        {
+            MomentName.Text = t.Name;
+            MomentNote.Text = t.Description;
+            // A line of another form of the hero is not said at this one.
+            mine = mine.Where(l => l.ItemIn(_set) == _item).ToList();
+            var all = Sought.Length == 0 || Hit(t.Name);
+            var entries = EntriesOf(_set, _item, t);
+            // Yours first: the groups the game has none of, then those your lines join.
+            foreach (var g in mine.Where(l => CurrentEntry(l, t, entries) is null).GroupBy(l => l.Target))
+            {
+                var (keys, index) = VoiceTriggers.Condition(g.First());
+                var title = When(_set, t, keys, index);
+                var adds = g.Where(l => all || Hit(title) || Hit(l.Subtitle)).ToList();
+                if (adds.Count == 0) continue;
+                Add(GroupRow(new Group(title, g.Key, null, g.Count())));
+                foreach (var l in adds) Add(YourRow(l, null));
+            }
+            foreach (var e in entries.OrderByDescending(e => mine.Any(l => CurrentEntry(l, t, entries) == e)))
+            {
+                var yours = mine.Where(l => CurrentEntry(l, t, entries) == e).ToList();
+                if (e.Voices.Count == 0 && yours.Count == 0) continue;
+                var title = When(_set, t, e);
+                var whole = all || Hit(title);
+                var says = e.Voices.Where(v => whole || Hit(SubtitleOf(_set, v))).ToList();
+                var adds = yours.Where(l => whole || Hit(l.Subtitle)).ToList();
+                if (says.Count + adds.Count == 0) continue;
+                Add(GroupRow(new Group(title, VoiceTriggers.Target(t, e.Keys, e.Index), e, yours.Count)));
+                foreach (var l in adds) Add(YourRow(l, null));
+                foreach (var v in says) Add(GameRow(new GameLine(v, e, t)));
+            }
+        }
+        else
+        {
+            MomentName.Text = _set is null ? "Your new lines" : $"Your new lines for {_set.Label}";
+            MomentNote.Text = "The lines this project adds to the game. Lines you replaced are under their own moment.";
+            foreach (var l in mine.Where(l => Sought.Length == 0 || Hit(l.Subtitle) || Hit(VoiceTriggers.Of(l)?.Name)))
+            {
+                var set = _setByKey.GetValueOrDefault(l.Set);
+                var trigger = VoiceTriggers.Of(l);
+                var condition = ConditionText(l, set, trigger);
+                Add(YourRow(l, (_set is not null ? "" : (set?.Label ?? "(hero not in this game)") + "  ·  ") +
+                               (trigger?.Name ?? l.Target) + (condition.Length > 0 ? ": " + condition : "")));
+            }
+        }
+        Finish();
+
+        void Finish()
+        {
+        if (Lines.Items.Count == 0)
             Lines.Items.Add(new ListBoxItem
             {
                 IsEnabled = false,
-                Content = new TextBlock
-                {
-                    Text = Project.VoiceLines.Count == 0 ? "No new lines yet." : "None of your lines match this.",
-                    Foreground = Palette.Muted,
-                },
+                Padding = new Avalonia.Thickness(20, 8),
+                Content = Muted(Sought.Length > 0 ? $"Nothing here matches \"{Sought}\"."
+                                : _speaker is null && _trigger is null ? "None yet. Pick a moment on the left, then + New line."
+                                : "This hero has no lines for this moment."),
             });
         Lines.SelectedItem = selected;
-        if (selected is null && _line is not null && !shown.Contains(_line)) { _line = null; Compose(); }
+        if (selected is null && _picked is not null) { _picked = null; Compose(); }
         _quiet = false;
+        }
     }
 
-    private ListBoxItem LineRow(VoiceLine l)
+    /// <summary>The same line or group as before a refill made its row again.</summary>
+    private static bool Same(object a, object b) => (a, b) switch
     {
-        var set = _setByKey.GetValueOrDefault(l.Set);
-        var trigger = VoiceTriggers.Of(l);
-        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("140,220,*,90") };
-        void Cell(int col, string text, IBrush ink)
+        (GameLine x, GameLine y) => x.VoiceId == y.VoiceId && x.Trigger == y.Trigger && x.Entry.Index == y.Entry.Index,
+        (Group x, Group y) => x.Target == y.Target,
+        (SpokenLine x, SpokenLine y) => x.Line.Event == y.Line.Event,
+        _ => a is not null && ReferenceEquals(a, b),
+    };
+
+    private static ListBoxItem GroupRow(Group g)
+    {
+        var n = (g.Entry?.Voices.Count ?? 0) + g.Yours;
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        row.Children.Add(new TextBlock { Text = g.Title, FontWeight = FontWeight.SemiBold, Foreground = Palette.Fg });
+        row.Children.Add(new TextBlock
         {
-            var tb = new TextBlock { Text = text, Foreground = ink, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Avalonia.Thickness(0, 0, 10, 0) };
-            Grid.SetColumn(tb, col);
-            grid.Children.Add(tb);
-            if (col == 2) _subtitleCells[l] = tb;
-        }
-        Cell(0, set is null ? "(set not in this game)"
-                : set.ItemPackages.Count > 1 ? $"{set.Label}, {FormName(set, l.ItemIn(set))}" : set.Label,
-             set is null ? Palette.TagRed : Palette.Fg);
-        var condition = ConditionText(l, set, trigger);
-        Cell(1, (trigger?.Name ?? l.Target) + (condition.Length > 0 ? ": " + condition : ""), Palette.Fg);
-        Cell(2, SubtitleCell(l), string.IsNullOrWhiteSpace(l.Subtitle) ? Palette.Muted : Palette.Fg);
-        var staged = HasAudio(l);
-        Cell(3, staged ? "staged" : "no audio", staged ? Palette.TagGreen : Palette.TagRed);
-        return new ListBoxItem { Tag = l, Content = grid };
+            Text = n == 1 ? "1 line" : $"plays one of {n}",
+            Foreground = Palette.Muted,
+        });
+        return new ListBoxItem { Tag = g, Content = row, Classes = { "group" } };
+    }
+
+    private ListBoxItem LineRow(object tag, string text, bool faint, string under, string state, IBrush stateInk, bool playable, Action<TextBlock> cell = null)
+    {
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("34,*,Auto") };
+        var play = new Button { Content = "▶", Classes = { "play" }, IsVisible = playable };
+        ToolTip.SetTip(play, "Play this line");
+        play.Click += (_, _) => Play(tag, original: false);
+        grid.Children.Add(play);
+        var words = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        var tb = new TextBlock { Text = text, Foreground = faint ? Palette.Muted : Palette.Fg, TextTrimming = TextTrimming.CharacterEllipsis };
+        cell?.Invoke(tb);
+        words.Children.Add(tb);
+        if (under is not null) words.Children.Add(new TextBlock { Text = under, FontSize = 12, Foreground = Palette.Muted, TextTrimming = TextTrimming.CharacterEllipsis });
+        Grid.SetColumn(words, 1);
+        grid.Children.Add(words);
+        var s = new TextBlock { Text = state, Foreground = stateInk, Margin = new Avalonia.Thickness(12, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(s, 2);
+        grid.Children.Add(s);
+        return new ListBoxItem { Tag = tag, Content = grid };
+    }
+
+    private ListBoxItem GameRow(GameLine g)
+    {
+        var text = SubtitleOf(_set, g.VoiceId);
+        var clip = ClipOf(_set, g.VoiceId);
+        var staged = clip is not null && StagedOn(clip.MediaId) is not null;
+        return LineRow(g, text.Length > 0 ? text : "(no subtitle)", text.Length == 0, null,
+                       staged ? "replaced" : "", Palette.TagGreen, clip is not null);
+    }
+
+    private ListBoxItem YourRow(VoiceLine l, string under)
+    {
+        var audio = HasAudio(l);
+        return LineRow(l, SubtitleCell(l), string.IsNullOrWhiteSpace(l.Subtitle), under,
+                       audio ? "new" : "new, no audio yet", audio ? Palette.TagPurple : Palette.TagRed, audio, tb => _subtitleCells[l] = tb);
     }
 
     private static string SubtitleCell(VoiceLine l) => string.IsNullOrWhiteSpace(l.Subtitle) ? "(no subtitle)" : l.Subtitle;
 
-    private bool HasAudio(VoiceLine l) => _owner.StagedFiles.Any(p => p.MediaId == l.MediaId);
+    private PendingWem StagedOn(uint media) => _owner.StagedFiles.FirstOrDefault(p => p.MediaId == media);
+
+    private bool HasAudio(VoiceLine l) => StagedOn(l.MediaId) is not null;
+
+    // ---- a line's audio ---------------------------------------------------------------------
+
+    /// <summary>The game's clip for a line, or null while the hero's banks are being read or when it has none.</summary>
+    private VoiceMedia.Clip ClipOf(VoiceSet set, int voiceId) =>
+        RowOf(set, voiceId)?.Event is { Length: > 0 } ev && _clips.TryGetValue(set.HeroId, out var map)
+            ? map.GetValueOrDefault(VoiceLine.Fnv(ev)) : null;
+
+    /// <summary>Reads the picked hero's voice banks in the background, once; the play buttons appear when they are in.</summary>
+    private async Task ReadClips()
+    {
+        if (_set is null && _speaker is null) return;
+        var hero = _set?.HeroId ?? VoiceMedia.Others;
+        if (_media is null || !_media.Language.Equals(Session.Language, StringComparison.OrdinalIgnoreCase) || !ReferenceEquals(_media.Session, Session))
+        {
+            _media = new VoiceMedia(Session, Session.Language);
+            _clips.Clear();
+        }
+        if (_clips.ContainsKey(hero)) return;
+        var media = _media;
+        try
+        {
+            var map = await Task.Run(() => hero == VoiceMedia.Others ? media.OfOthers() : media.Of(hero));
+            if (!ReferenceEquals(media, _media)) return;
+            _clips[hero] = map;
+        }
+        catch (Exception ex) { Status.Text = $"could not read this hero's audio: {ex.Message}"; return; }
+        if ((_speaker is not null ? VoiceMedia.Others : _set?.HeroId) != hero) return;
+        RefreshLines();
+        if (_picked is GameLine or SpokenLine) Compose();
+    }
+
+    private (uint Media, string Bank, string Name)? AudioOf(object tag) => tag switch
+    {
+        VoiceLine l => (l.MediaId, null, l.EventName),
+        ProjectLayer l => (l.MediaId, null, l.EventName),
+        SpokenLine s when ClipOf(s) is { } c => (c.MediaId, c.Bank, s.Line.Event),
+        GameLine g when ClipOf(_set, g.VoiceId) is { } c => (c.MediaId, c.Bank, RowOf(_set, g.VoiceId).Event),
+        _ => null,
+    };
+
+    private void Play(object tag, bool original)
+    {
+        if (AudioOf(tag) is not { } a) { Status.Text = "this line has no audio to play."; return; }
+        Status.Text = _owner.PlayVoice(a.Media, a.Bank, a.Name, original);
+    }
+
+    /// <summary>A file onto a line: the game's is replaced by it, one of yours is given it.</summary>
+    internal async Task SetAudio(object tag, string path)
+    {
+        if (AudioOf(tag) is not { } a) { Status.Text = "this line's audio cannot be replaced: the game's banks have none for it."; return; }
+        Status.Text = $"reading {System.IO.Path.GetFileName(path)}…";
+        await _owner.StageVoice(a.Media, path, a.Name);
+        Status.Text = StagedOn(a.Media) is { } p && p.FullPath == path
+            ? $"{p.FileName} is on this line now. Build mod in the main window puts it in the game."
+            : _owner.SaidLast;
+    }
+
+    private async Task Choose(object tag)
+    {
+        var picked = await StorageProvider.OpenFilePickerAsync(new Avalonia.Platform.Storage.FilePickerOpenOptions
+        {
+            Title = "Audio for this line",
+            FileTypeFilter = [new("Audio") { Patterns = [.. AudioDecode.Extensions.Select(e => "*" + e)] }],
+        });
+        if (picked.Count > 0) await SetAudio(tag, picked[0].Path.LocalPath);
+    }
+
+    private void HookDrop()
+    {
+        DragDrop.SetAllowDrop(this, true);
+        ListBoxItem lit = null;
+        void Light(ListBoxItem item)
+        {
+            if (ReferenceEquals(lit, item)) return;
+            lit?.Classes.Remove("drop");
+            lit = item;
+            lit?.Classes.Add("drop");
+        }
+        // A row under the pointer; over the panel on the right, the picked line.
+        ListBoxItem Under(DragEventArgs e)
+        {
+            for (var v = e.Source as Avalonia.Visual; v is not null; v = Avalonia.VisualTree.VisualExtensions.GetVisualParent(v))
+            {
+                if (v is ListBoxItem { Tag: VoiceLine or GameLine or Group or SpokenLine or ProjectLayer } item) return item;
+                if (ReferenceEquals(v, Composer)) return Lines.SelectedItem as ListBoxItem;
+            }
+            return null;
+        }
+        static List<string> Files(DragEventArgs e) =>
+            Avalonia.Input.DataTransferExtensions.TryGetFiles(e.DataTransfer)?
+                .Select(f => Avalonia.Platform.Storage.StorageProviderExtensions.TryGetLocalPath(f))
+                .Where(p => p is not null && AudioDecode.CanDecode(p)).ToList() ?? [];
+
+        AddHandler(DragDrop.DragOverEvent, (_, e) =>
+        {
+            var item = Files(e).Count > 0 ? Under(e) : null;
+            Light(item);
+            e.DragEffects = item is null ? DragDropEffects.None : DragDropEffects.Copy;
+            e.Handled = true;
+        });
+        AddHandler(DragDrop.DragLeaveEvent, (_, _) => Light(null));
+        AddHandler(DragDrop.DropEvent, async (_, e) =>
+        {
+            var files = Files(e);
+            var tag = Under(e)?.Tag;
+            Light(null);
+            e.Handled = true;
+            e.DragEffects = tag is null || files.Count == 0 ? DragDropEffects.None : DragDropEffects.Copy;
+            if (files.Count > 0 && tag is not null) await Dropped(tag, files);
+        });
+    }
+
+    /// <summary>Files let go on a line replace its audio; on a group's heading, each becomes a new line of that group.</summary>
+    internal async Task Dropped(object tag, List<string> files)
+    {
+        if (tag is Group g)
+        {
+            var made = 0;
+            foreach (var f in files)
+            {
+                if (await NewLine(g.Target) is not { } line) return;
+                await SetAudio(line, f);
+                made++;
+            }
+            if (made > 1) Status.Text = $"{made} new lines added to \"{g.Title}\", one per file.";
+        }
+        else if (tag is SpokenLine s && files.Count > 1)
+        {
+            foreach (var f in files) if (!await TakeTurns(s, f)) return;
+            Status.Text = $"{files.Count} files added. How it plays, on the right, sets their order and chances.";
+        }
+        else if (files.Count > 1) Status.Text = "one line takes one file. Drop several on a group's heading to add a new line for each.";
+        else
+        {
+            Pick(tag);
+            await SetAudio(tag, files[0]);
+        }
+    }
+
+    private void Pick(object tag)
+    {
+        if (Lines.Items.OfType<ListBoxItem>().FirstOrDefault(i => Same(i.Tag, tag)) is { } item) Lines.SelectedItem = item;
+    }
 
     /// <summary>A line's condition in words: the hero it is keyed by, the entry's keys, or which entry.</summary>
     private string ConditionText(VoiceLine l, VoiceSet set, VoiceTriggers.Trigger t)
@@ -376,7 +709,7 @@ public partial class VoiceLinesWindow : Window
         var (keys, index) = VoiceTriggers.Condition(l);
         if (t.HeroKey && keys.TryGetValue("HeroID", out var hero))
             return HeroText(hero, keys.GetValueOrDefault("SculptID") ?? "0", set is null ? [] : EntriesOf(l, set, t));
-        if (keys.Count > 0) return string.Join(", ", keys.Values.Select(Short));
+        if (keys.Count > 0) return string.Join(", ", keys.Where(Says).Select(k => KeyText(k.Key, k.Value)));
         if (set is not null && index >= 0 && EntriesOf(l, set, t).ElementAtOrDefault(index) is { } e)
             return EntryText(set, e);
         return index >= 0 ? $"entry {index}" : "";
@@ -399,7 +732,7 @@ public partial class VoiceLinesWindow : Window
     /// <summary>An existing entry, as what its first line says.</summary>
     private string EntryText(VoiceSet set, VoiceTriggers.Entry e)
     {
-        var keys = e.Keys.Count > 0 ? string.Join(", ", e.Keys.Values.Select(Short)) + "   " : "";
+        var keys = e.Keys.Count > 0 ? string.Join(", ", e.Keys.Where(Says).Select(k => KeyText(k.Key, k.Value))) + "   " : "";
         var first = e.Voices.Count > 0 ? $"\"{SubtitleOf(set, e.Voices[0])}\"" : "(no lines)";
         var more = e.Voices.Count > 1 ? $"  +{e.Voices.Count - 1}" : "";
         return keys + first + more;
@@ -420,9 +753,10 @@ public partial class VoiceLinesWindow : Window
 
     // ---- making a line ----------------------------------------------------------------------
 
-    private async Task NewLine()
+    /// <param name="target">the group it joins; null: the moment's first the game has lines in</param>
+    private async Task<VoiceLine> NewLine(string target = null)
     {
-        if (_adding || _set is null || _trigger is null || Unavailable(_set, _item, _trigger) is not null) return;
+        if (_adding || _set is null || _trigger is null || Unavailable(_set, _item, _trigger) is not null) return null;
         var set = _set;
         var item = _item;
         var t = _trigger;
@@ -442,93 +776,185 @@ public partial class VoiceLinesWindow : Window
             if (!ReferenceEquals(project, Project))
             {
                 Status.Text = "another project was opened while the line was being added; no line was added.";
-                return;
+                return null;
             }
             if (project.VoiceLines.Any(l => l.VoiceId == id))
                 id = VoiceLineBuilder.AllocateVoiceId(session, set, project.VoiceLines.Select(l => l.VoiceId), gameIds);
-            // It starts on the first entry that has lines: always a target the build accepts,
-            // and the composer is where it is changed.
+            // Without a group it starts on the first entry that has lines: always a target the
+            // build accepts, and "When" is where it is changed.
             var start = Usable(set, item, t).First();
             var line = new VoiceLine
             {
                 Set = set.Key,
                 Item = set.ItemPackages.Count > 1 ? item : null,
                 VoiceId = id,
-                Target = VoiceTriggers.Target(t, start.Keys, start.Index),
+                Target = target ?? VoiceTriggers.Target(t, start.Keys, start.Index),
             };
             project.VoiceLines.Add(line);
-            _line = line;
             _owner.VoiceLinesChanged();
             RefreshSetFilter();
             RefreshTriggers();
-            RefreshLines();
-            Compose();
-            Status.Text = $"added VoiceID {id}. Give it a subtitle and a condition here, and its audio in the main window under \"New lines\".";
+            // Shown even when the search would hide a line that says nothing yet.
+            if (_set == set && _trigger == t)
+            {
+                if (Sought.Length > 0) { _quiet = true; Search.Text = ""; _quiet = false; RefreshTriggers(); }
+                _picked = line;
+                RefreshLines();
+                Compose();
+                if (Lines.SelectedItem is { } at) Lines.ScrollIntoView(at);
+            }
+            Status.Text = "Line added. Write its subtitle and give it an audio file on the right.";
+            return line;
         }
-        catch (Exception ex) { Status.Text = "could not add a line: " + ex.Message; }
+        catch (Exception ex) { Status.Text = "could not add a line: " + ex.Message; return null; }
         finally { _adding = false; RefreshNewButton(status: false); }
     }
 
     private void Delete(VoiceLine l)
     {
         Project.VoiceLines.Remove(l);
-        if (_line == l) _line = null;
+        if (_line == l) _picked = null;
         _owner.VoiceLinesChanged();
         RefreshSetFilter();
         RefreshTriggers();
         RefreshLines();
         Compose();
-        Status.Text = $"removed VoiceID {l.VoiceId}.";
+        Status.Text = "Line deleted.";
     }
 
-    // ---- the composer -----------------------------------------------------------------------
+    // ---- the panel on the right -------------------------------------------------------------
 
     private void Compose()
     {
         ComposerBody.Children.Clear();
-        var l = _line;
-        if (l is null)
+        _relevantBox = null;
+        switch (_picked)
         {
-            ComposerBody.Children.Add(Muted(
-                "Pick a voice set at the top and a trigger on the left, then + New line. " +
-                "Pick one of your lines in the table to edit it."));
-            return;
+            case GameLine g when _set is not null: ComposeGameLine(g); break;
+            case Group g when _set is not null: ComposeGroup(g); break;
+            case VoiceLine l: ComposeLine(l); break;
+            case SpokenLine s when _speaker is not null: ComposeSpoken(s); break;
+            case ProjectLayer l: ComposeAlternative(l); break;
+            default:
+                if (_speaker is not null)
+                {
+                    ComposerBody.Children.Add(Title("Pick a line"));
+                    ComposerBody.Children.Add(Muted("Hear it, replace it, or add files of yours and choose how they play together."));
+                    break;
+                }
+                ComposerBody.Children.Add(Title("Pick a line"));
+                ComposerBody.Children.Add(Muted("Pick one of the game's lines to hear it or replace its audio, or add a line of your own with + New line."));
+                ComposerBody.Children.Add(Muted("When a group has several lines, the game plays one of them at random. A new line joins that draw."));
+                break;
         }
+    }
+
+    private static TextBlock Title(string text) =>
+        new() { Text = text, FontSize = 16, FontWeight = FontWeight.SemiBold, Foreground = Palette.Fg, TextWrapping = TextWrapping.Wrap };
+
+    private void ComposeGroup(Group g)
+    {
+        ComposerBody.Children.Add(Title(g.Title));
+        var has = g.Entry?.Voices.Count ?? 0;
+        ComposerBody.Children.Add(Muted(
+            has + g.Yours == 1 ? "One line, so the game always plays it here."
+            : has == 0 ? $"Only your {g.Yours} lines: the game plays one of them at random."
+            : $"The game plays one of these {has + g.Yours} lines at random" + (g.Yours > 0 ? $", {g.Yours} of them yours." : ".")));
+        var heals = g.Entry is not null && HealDeferred(_set, _item, _trigger, g.Entry.Keys);
+        var add = new Button
+        {
+            Content = "+ New line in this group", Classes = { "tool", "key" },
+            IsEnabled = !heals && BtnNewLine.IsEnabled && (g.Entry is null || g.Entry.Voices.Count > 0),
+        };
+        add.Click += async (_, _) => await NewLine(g.Target);
+        ComposerBody.Children.Add(add);
+        ComposerBody.Children.Add(Muted(heals ? HealNote : "Or drop audio files on the heading: each becomes a new line here."));
+    }
+
+    private void ComposeGameLine(GameLine g)
+    {
+        var row = RowOf(_set, g.VoiceId);
+        var clip = ClipOf(_set, g.VoiceId);
+        ComposerBody.Children.Add(Title(string.IsNullOrWhiteSpace(row?.Subtitle) ? "(no subtitle)" : row.Subtitle));
+        ComposerBody.Children.Add(Muted($"The game's line  ·  {g.Trigger.Name}: {When(_set, g.Trigger, g.Entry)}"));
+        ComposerBody.Children.Add(AudioField(g, clip is null
+            ? _clips.ContainsKey(_set.HeroId) ? "the game has no audio for this line" : "reading…"
+            : "the game's own"));
+        if (clip is { Variants: > 1 })
+            ComposerBody.Children.Add(Muted($"The game has {clip.Variants} recordings of this line and picks one. This replaces the first; the others are in the main window."));
+
+        // One recording can be said at several moments, and a replacement is heard at all of them.
+        var also = EntriesOf(_set, _item).SelectMany(kv => kv.Value.Where(e => e.Voices.Contains(g.VoiceId) &&
+                                                                           !(kv.Key == g.Trigger.Field && e.Index == g.Entry.Index))
+                                                              .Select(e => $"{VoiceTriggers.ByField(kv.Key).Name}: {When(_set, VoiceTriggers.ByField(kv.Key), e)}")).Distinct().ToList();
+        if (also.Count > 0)
+            ComposerBody.Children.Add(Muted("Also said at " + string.Join("; ", also.Take(4)) + (also.Count > 4 ? $"; and {also.Count - 4} more" : "") +
+                                            ". Replacing it changes it there too."));
+        ComposerBody.Children.Add(Muted("To keep this line and add yours to the draw, use + New line in this group."));
+        var group = Lines.Items.OfType<ListBoxItem>().Select(i => i.Tag as Group).FirstOrDefault(x => x?.Entry?.Index == g.Entry.Index);
+        var beside = new Button { Content = "+ New line in this group", Classes = { "tool" }, IsEnabled = BtnNewLine.IsEnabled && !HealDeferred(_set, _item, g.Trigger, g.Entry.Keys) };
+        beside.Click += async (_, _) => { if (group is not null) await NewLine(group.Target); };
+        ComposerBody.Children.Add(beside);
+        // The draw above is between lines, each with a subtitle of its own; this is inside the one line.
+        if (clip is not null)
+        {
+            var ev = VoiceLine.Fnv(row.Event);
+            var on = new SoundRow { Bank = System.IO.Path.GetFileNameWithoutExtension(clip.Bank), EventHash = ev, EventName = row.Event,
+                                    MediaId = clip.MediaId, Codec = "VORBIS", Kind = "VO" };
+            ComposerBody.Children.Add(Field("How this line plays", HowItPlays(clip, ev, path => _owner.AddAlternativeTo(on, path))));
+        }
+        ComposerBody.Children.Add(Ids($"Voice id {g.VoiceId}\n{row?.Event}" + (clip is null ? "" : $"\nMedia {clip.MediaId}")));
+    }
+
+    /// <summary>What a line plays now, and the buttons to hear it, change it and take the change back.</summary>
+    private Control AudioField(object tag, string none)
+    {
+        var a = AudioOf(tag);
+        var staged = a is { } x ? StagedOn(x.Media) : null;
+        var yours = tag is VoiceLine or ProjectLayer;
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = staged is null ? none : staged.FileName + (staged.Seconds is { } s ? $"   {s:0.0} s" : ""),
+            Foreground = staged is not null ? (yours ? Palette.TagPurple : Palette.TagGreen) : yours ? Palette.TagRed : Palette.Fg,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        if (a is null) return Field("Audio", panel);
+        var row = new WrapPanel { ItemSpacing = 6, LineSpacing = 6 };
+        void Press(string text, Action act, bool key = false)
+        {
+            var b = new Button { Content = text, Classes = { "tool" } };
+            if (key) b.Classes.Add("key");
+            b.Click += (_, _) => act();
+            row.Children.Add(b);
+        }
+        if (staged is not null || !yours) Press("▶ Play", () => Play(tag, false), key: true);
+        if (staged is not null && !yours) Press("Play the game's", () => Play(tag, true));
+        Press(staged is null && !yours ? "Replace with file…" : "Choose file…", async () => await Choose(tag), key: staged is null && yours);
+        if (staged is not null) Press(yours ? "Remove audio" : "Undo replacement", () => { _owner.UnstageVoice(a.Value.Media); Status.Text = yours ? "Audio removed." : "The game's own line is back."; });
+        panel.Children.Add(row);
+        panel.Children.Add(Muted("Or drop a file here."));
+        return Field("Audio", panel);
+    }
+
+    private static Control Ids(string text) => new SelectableTextBlock { Text = text, FontSize = 12, Foreground = Palette.Muted, Margin = new Avalonia.Thickness(0, 8, 0, 0), TextWrapping = TextWrapping.Wrap };
+
+    private void ComposeLine(VoiceLine l)
+    {
         var set = _setByKey.GetValueOrDefault(l.Set);
         var t = VoiceTriggers.Of(l);
+        ComposerBody.Children.Add(Title("Your new line"));
         if (set is null || t is null)
         {
             ComposerBody.Children.Add(Muted($"This line's voice set or trigger is not in this game ({l.Set}, {l.Target}). It cannot be built; delete it or open the game it was made for."));
             ComposerBody.Children.Add(DeleteButton(l));
             return;
         }
+        ComposerBody.Children.Add(Muted($"{set.Label}" + (set.ItemPackages.Count > 1 ? $", {FormName(set, l.ItemIn(set))}" : "") + $"  ·  {t.Name}"));
+        // Its own file first: a line with none is the one thing that stops a build.
+        ComposerBody.Children.Add(AudioField(l, "none yet"));
 
-        // Title: what fires it, for whom, and the way out.
-        var head = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-        head.Children.Add(new TextBlock
-        {
-            Text = $"{t.Name}  ·  {set.Label}" + (set.ItemPackages.Count > 1 ? $", {FormName(set, l.ItemIn(set))}" : ""),
-            FontWeight = FontWeight.Bold,
-            FontSize = 14,
-            Foreground = Palette.Fg,
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-        var del = DeleteButton(l);
-        Grid.SetColumn(del, 1);
-        head.Children.Add(del);
-        ComposerBody.Children.Add(head);
-        ComposerBody.Children.Add(Muted(t.Description));
-
-        ComposerBody.Children.Add(Field("When", ConditionEditor(l, set, t)));
-        if (VoiceTriggers.KeysDiffer(t, l) is { } stale)
-            ComposerBody.Children.Add(new TextBlock
-            {
-                Text = $"This line's target {stale}. Until then it cannot be built.",
-                Foreground = Palette.TagRed,
-                TextWrapping = TextWrapping.Wrap,
-            });
-
-        var subtitle = new TextBox { Text = l.Subtitle, PlaceholderText = "What the subtitle shows while the line plays", MinWidth = 300 };
+        var subtitle = new TextBox { Text = l.Subtitle, PlaceholderText = "What the subtitle shows while the line plays", TextWrapping = TextWrapping.Wrap };
         subtitle.TextChanged += (_, _) =>
         {
             if (l.Subtitle == subtitle.Text) return;
@@ -543,6 +969,15 @@ public partial class VoiceLinesWindow : Window
         };
         ComposerBody.Children.Add(Field("Subtitle", subtitle));
 
+        ComposerBody.Children.Add(Field("When", ConditionEditor(l, set, t)));
+        if (VoiceTriggers.KeysDiffer(t, l) is { } stale)
+            ComposerBody.Children.Add(new TextBlock
+            {
+                Text = $"This line's target {stale}. Until then it cannot be built.",
+                Foreground = Palette.TagRed,
+                TextWrapping = TextWrapping.Wrap,
+            });
+
         // A trigger only ever spoken to teammates says so when Teammates is off: the line
         // would never be heard at all.
         var alliesNote = new TextBlock
@@ -552,7 +987,7 @@ public partial class VoiceLinesWindow : Window
             TextWrapping = TextWrapping.Wrap,
             IsVisible = t.NeedsAllies && !l.HearAllies,
         };
-        var heard = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
+        var heard = new WrapPanel { ItemSpacing = 14 };
         heard.Children.Add(Flag("You", l.HearSelf, v => l.HearSelf = v));
         heard.Children.Add(Flag("Teammates", l.HearAllies, v => { l.HearAllies = v; alliesNote.IsVisible = t.NeedsAllies && !v; }));
         heard.Children.Add(Flag("Enemies", l.HearEnemies, v => l.HearEnemies = v));
@@ -566,20 +1001,14 @@ public partial class VoiceLinesWindow : Window
         heardPanel.Children.Add(alliesNote);
         ComposerBody.Children.Add(Field("Heard by", heardPanel));
 
-        var staged = _owner.StagedFiles.FirstOrDefault(p => p.MediaId == l.MediaId);
-        var audio = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-        audio.Children.Add(new TextBlock
-        {
-            Text = staged is null ? "none yet" : $"{staged.FileName}{(staged.Seconds is { } s ? $"  ({s:0.00} s)" : "")}",
-            Foreground = staged is null ? Palette.TagRed : Palette.TagGreen,
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-        var show = new Button { Content = staged is null ? "Stage it in the main window" : "Show in the main window", Classes = { "tool" } };
+        var foot = new WrapPanel { ItemSpacing = 6, LineSpacing = 6, Margin = new Avalonia.Thickness(0, 6, 0, 0) };
+        var show = new Button { Content = "Show in the main window", Classes = { "tool" } };
+        ToolTip.SetTip(show, "Its row under \"New lines\", where notes, tags and its volume are set.");
         show.Click += (_, _) => _owner.RevealNewLines();
-        audio.Children.Add(show);
-        ComposerBody.Children.Add(Field("Audio", audio));
-
-        ComposerBody.Children.Add(Muted($"VoiceID {l.VoiceId}  ·  event {l.EventName}  ·  media {l.MediaId}"));
+        foot.Children.Add(show);
+        foot.Children.Add(DeleteButton(l));
+        ComposerBody.Children.Add(foot);
+        ComposerBody.Children.Add(Ids($"Voice id {l.VoiceId}\n{l.EventName}\nMedia {l.MediaId}"));
     }
 
     /// <summary>Which entry the line joins, in the trigger's own terms.</summary>
@@ -626,17 +1055,17 @@ public partial class VoiceLinesWindow : Window
         if (t.HeroKey)
         {
             // Keyed by a hero: pick the hero; the entry is found, or made when it is new.
-            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var row = new StackPanel { Spacing = 6 };
             var choices = new List<(string Id, string Label)>();
             if (entries.Any(e => e.Keys.GetValueOrDefault("HeroID") == "0"))
-                choices.Add(("0", "Anyone (when no other entry matches)"));
+                choices.Add(("0", "Anyone else"));
             foreach (var h in _heroes)
             {
                 var have = entries.Where(e => e.Keys.GetValueOrDefault("HeroID") == h.HeroId).Sum(e => e.Voices.Count);
                 choices.Add((h.HeroId, have > 0 ? $"{h.HeroName}   (has {have})" : h.HeroName));
             }
-            var heroBox = new ComboBox { ItemsSource = choices.Select(c => c.Label).ToList(), MinWidth = 260 };
-            var formBox = new ComboBox { MinWidth = 90 };
+            var heroBox = new ComboBox { ItemsSource = choices.Select(c => c.Label).ToList(), HorizontalAlignment = HorizontalAlignment.Stretch };
+            var formBox = new ComboBox { MinWidth = 120 };
             row.Children.Add(heroBox);
             row.Children.Add(formBox);
             var hero = keys.GetValueOrDefault("HeroID") ?? "0";
@@ -672,8 +1101,7 @@ public partial class VoiceLinesWindow : Window
         var entryBox = new ComboBox
         {
             ItemsSource = entries.Select(e => EntryText(set, e)).ToList(),
-            MinWidth = 420,
-            MaxWidth = 640,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
         };
         var current = keys.Count > 0 ? VoiceTriggers.Find(entries, keys) : entries.ElementAtOrDefault(index);
         entryBox.SelectedIndex = current is null ? -1 : entries.IndexOf(current);
@@ -682,7 +1110,7 @@ public partial class VoiceLinesWindow : Window
         var inputs = new Dictionary<string, AutoCompleteBox>();
         if (t.NewEntry && t.Keys is { Length: > 0 })
         {
-            var grid = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var grid = new StackPanel { Spacing = 6 };
             foreach (var k in t.Keys)
             {
                 var box = new AutoCompleteBox
@@ -692,13 +1120,12 @@ public partial class VoiceLinesWindow : Window
                     MinimumPrefixLength = 0,
                     FilterMode = AutoCompleteFilterMode.Contains,
                     PlaceholderText = k,
-                    MinWidth = k.Contains("Tag") ? 300 : 140,
                 };
                 ToolTip.SetTip(box, k);
                 inputs[k] = box;
                 grid.Children.Add(box);
             }
-            panel.Children.Add(Muted("or your own values for a new entry:"));
+            panel.Children.Add(Muted("or your own, for a new group:"));
             panel.Children.Add(grid);
         }
 
@@ -783,8 +1210,8 @@ public partial class VoiceLinesWindow : Window
         var yours = others > 0 ? $" Your {others} other line{(others == 1 ? "" : "s")} here join{(others == 1 ? "s" : "")} it too." : "";
         if (entry is null)
             return t.NewEntry
-                ? "A new entry: the game has no lines for this, so it picks only from yours." + yours
-                : "No such entry in this voice set.";
+                ? "The game has no lines for this, so it plays only yours." + yours
+                : "This hero has no such group.";
         var n = entry.Voices.Count;
         var sample = n > 0 ? $", such as \"{SubtitleOf(set, entry.Voices[0])}\"" : "";
         return $"Joins {n} line{(n == 1 ? "" : "s")} the game already has here{sample}; one is picked at random." + yours;
@@ -894,6 +1321,165 @@ public partial class VoiceLinesWindow : Window
         return log.ToString();
     }
 
+    /// <summary>The render harness: the announcer's lines looked at, replaced and given alternatives.</summary>
+    internal async Task TestSpeakers(string dir, string audio, Action<string, bool, string> check, Action<string> shoot, Action pump)
+    {
+        string Copy(string name) { var to = System.IO.Path.Combine(dir, name + System.IO.Path.GetExtension(audio)); System.IO.File.Copy(audio, to, true); return to; }
+        List<T> Shown<T>() => Lines.Items.OfType<ListBoxItem>().Select(i => i.Tag).OfType<T>().ToList();
+        async Task Until(Func<bool> done)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (!done() && clock.Elapsed.TotalSeconds < 30) { pump(); await Task.Delay(10); }
+        }
+        await Until(() => _speakers.Count > 0);
+        check("the other voices are listed", _speakers.Count >= 25 && _speakers[0].Id == VoiceSpeaker.Galacta, $"{_speakers.Count}");
+        SetFilter.SelectedIndex = _sets.Count + 1;
+        await Until(() => _clips.ContainsKey(VoiceMedia.Others));
+        pump();
+        check("Galacta's lines are listed", Shown<SpokenLine>().Count == _speaker.Lines.Count, $"{Shown<SpokenLine>().Count}");
+        shoot("9-announcer");
+        Search.Text = "ko double";
+        pump();
+        var line = Shown<SpokenLine>().Single(s => s.Line.VoiceId == 40170030);
+        Pick(line);
+        check("it has audio", ClipOf(line) is not null, "");
+        await Dropped(line, [Copy("My double KO"), Copy("Another double KO")]);
+        pump();
+        check("two files take turns with it", AlternativesOf(line.Line).Count == 2 && AlternativesOf(line.Line).All(l => StagedOn(l.MediaId) is not null), Status.Text);
+        await Dropped(AlternativesOf(line.Line)[1], [Copy("Third double KO")]);
+        check("one's file can be changed", StagedOn(AlternativesOf(line.Line)[1].MediaId)?.FileName.StartsWith("Third") == true, Status.Text);
+        await Dropped(line, [Copy("My replacement KO")]);
+        pump();
+        check("and hers replaced beside them", StagedOn(ClipOf(line).MediaId) is not null && AlternativesOf(line.Line).Count == 2, Status.Text);
+        Pick(line);
+        Compose();
+        shoot("10-takes-turns");
+        // How the three play, set in the panel: the shares, the game's line left out, order, one alongside.
+        PlaybackPanel Panel() => ComposerBody.GetLogicalDescendants().OfType<PlaybackPanel>().Single();
+        var panel = Panel();
+        await Until(() => panel.Ready.IsCompleted);
+        pump();
+        uint mine0 = AlternativesOf(line.Line)[0].Ids.SoundId, mine1 = AlternativesOf(line.Line)[1].Ids.SoundId;
+        check("the panel has the line and both files", panel.Rule.Items.Count == 3 && panel.Look.Now is null, $"{panel.Rule.Items.Count}");
+        panel.SetChance(mine0, 80);
+        panel.SetChance(mine1, 20);
+        panel.SetChance(panel.Look.Template.Value, 0);
+        check("80 to 20 with the game's line left out is heard so", Math.Abs(panel.Rule.Shares()[mine0] - 0.8) < 0.001, panel.Rule.Said());
+        pump();
+        shoot("10b-chances");
+        panel.Set(panel.Rule with { Order = PlayOrder.InOrder, All = true, Between = PlayBetween.Pause, Seconds = 0.5 });
+        panel.Move(mine1, -1);
+        check("in order, one after another, the second first", panel.Rule.Items.First(i => i.Chance > 0).Sound == mine1 && Project.Playbacks.Count == 1, panel.Rule.Said());
+        pump();
+        shoot("10c-in-order");
+        _owner.SetAlongside(panel.Look, AlternativesOf(line.Line)[0], true);
+        check("a file can play along instead", panel.Rule.Items.Count == 2 && _owner.FilesOn(panel.Look).Count(l => !l.Alternative) == 1, panel.Rule.Said());
+        _owner.SetAlongside(panel.Look, AlternativesOf(line.Line)[0], false);
+        check("and join the others again", panel.Rule.Items.Count == 3 && panel.Rule.Items[^1].Sound == mine0, "");
+        await TakeTurns(line, Copy("Unwanted"));
+        RemoveAlternative(AlternativesOf(line.Line)[2]);
+        check("and leaves the rule", panel.Rule.Items.Count == 3 && Project.Playbacks.Count == 1, "");
+        check("one is removed with its audio", AlternativesOf(line.Line).Count == 2 && !_owner.StagedFiles.Any(p => p.FileName.StartsWith("Unwanted")), "");
+        Search.Text = "";
+        var wrong = 0;
+        for (var i = 0; i < _speakers.Count; i++)
+        {
+            SetFilter.SelectedIndex = _sets.Count + 1 + i;
+            pump();
+            if (Shown<SpokenLine>().Count != _speakers[i].Lines.Count) wrong++;
+        }
+        check("every other voice opens", wrong == 0, "");
+        SetFilter.SelectedIndex = _sets.Count + 2;
+        shoot("11-other-voice");
+    }
+
+    /// <summary>The render harness: a hero's moment looked at, heard, replaced and added to, through what the controls call.</summary>
+    internal async Task TestVoiceTab(string dir, string audio, Action<string, bool, string> said, Action<string> shoot, Action pump)
+    {
+        void check(string what, bool ok, string detail = "") => said(what, ok, detail);
+        void Hero(string id) { SetFilter.SelectedIndex = _sets.FindIndex(s => s.HeroId == id && s.IsDefault) + 1; }
+        void Moment(string field) => Triggers.SelectedItem = Triggers.Items.OfType<ListBoxItem>().First(i => (i.Tag as VoiceTriggers.Trigger)?.Field == field);
+        List<T> Shown<T>() => Lines.Items.OfType<ListBoxItem>().Select(i => i.Tag).OfType<T>().ToList();
+        string Copy(string name) { var to = System.IO.Path.Combine(dir, name + System.IO.Path.GetExtension(audio)); System.IO.File.Copy(audio, to, true); return to; }
+
+        check("opens on a hero, with the game's lines listed", _set is not null && Shown<GameLine>().Count > 0, $"{_set?.Label}, {Shown<GameLine>().Count} lines");
+        shoot("1-opened");
+
+        Hero("1024");
+        Moment("KillVoices");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (!_clips.ContainsKey("1024") && clock.Elapsed.TotalSeconds < 30) { pump(); await Task.Delay(10); }
+        var lines = Shown<GameLine>();
+        check("the game's lines have audio", lines.Count > 0 && lines.All(g => ClipOf(_set, g.VoiceId) is not null), $"{lines.Count} lines, banks read in {clock.ElapsedMilliseconds} ms");
+        var first = lines[0];
+        var clip = ClipOf(_set, first.VoiceId);
+        var own = _owner.VoiceBytes(clip.MediaId, clip.Bank, original: false);
+        check("a game line plays the game's clip", own is { Length: > 1000 } && BnkBuilder.Seconds(own) > 0.2, $"{BnkBuilder.Seconds(own):0.0} s");
+
+        Pick(first);
+        shoot("2-game-line");
+        await Dropped(first, [Copy("My replacement")]);
+        pump();
+        check("a file dropped on it replaces it", StagedOn(clip.MediaId)?.FileName.StartsWith("My replacement") == true, Status.Text);
+        check("and is what plays", _owner.VoiceBytes(clip.MediaId, clip.Bank, false) is { } now && !now.AsSpan().SequenceEqual(own));
+        check("the game's own can still be heard", _owner.VoiceBytes(clip.MediaId, clip.Bank, true).AsSpan().SequenceEqual(own));
+        check("it stays picked", _picked is GameLine g0 && g0.VoiceId == first.VoiceId);
+        shoot("3-replaced");
+        _owner.UnstageVoice(clip.MediaId);
+        pump();
+        check("undone, the game's plays again", _owner.VoiceBytes(clip.MediaId, clip.Bank, false).AsSpan().SequenceEqual(own));
+        await Dropped(first, [Copy("My replacement")]);
+
+        var group = Shown<Group>().First(g => g.Entry?.Voices.Count > 0);
+        await Dropped(group, [Copy("Line one"), Copy("Line two")]);
+        pump();
+        var mine = Project.VoiceLines.ToList();
+        check("two files dropped on a heading make two lines there", mine.Count == 2 && mine.All(l => l.Target == group.Target && HasAudio(l)), Status.Text);
+        mine[0].Subtitle = "First new line";
+        mine[1].Subtitle = "Second new line";
+        RefreshLines();
+        Pick(mine[1]);
+        Compose();
+        shoot("4-your-line");
+        Pick(Shown<Group>().First(g => g.Target == group.Target));
+        shoot("5-group");
+
+        // A search finds a line by what it says, in the moments and in the list.
+        var word = SubtitleOf(_set, first.VoiceId).Split(' ').OrderByDescending(x => x.Length).First().Trim('.', ',', '!', '?');
+        Search.Text = word;
+        pump();
+        var hits = Shown<GameLine>();
+        check("search narrows the list", hits.Count > 0 && hits.Count < lines.Count && hits.Any(g => g.VoiceId == first.VoiceId), $"\"{word}\": {hits.Count} of {lines.Count}");
+        shoot("6-search");
+        Search.Text = "";
+        pump();
+        Moment("AbilitiesVoices");
+        shoot("7-abilities");
+        Triggers.SelectedIndex = 0;
+        shoot("8-yours");
+        check("your lines are listed together", Shown<VoiceLine>().Count == 2);
+
+        // Every hero, form and moment draws, and each of the game's lines is listed.
+        int sets = 0, moments = 0, wrong = 0;
+        for (var i = 1; i <= _sets.Count; i++)
+        {
+            SetFilter.SelectedIndex = i;
+            sets++;
+            foreach (var t in VoiceTriggers.All.Where((_, n) => (n + i) % 6 == 0))
+            {
+                Moment(t.Field);
+                moments++;
+                if (Shown<GameLine>().Count != EntriesOf(_set, _item, t).Sum(e => e.Voices.Count)) wrong++;
+            }
+        }
+        check("every hero opens", wrong == 0 && sets > 40, $"{sets} voice sets, {moments} moments");
+        Hero("1024");
+        Moment("KillVoices");
+        pump();
+        _typing.Stop();
+        _owner.VoiceLinesChanged();
+    }
+
     // ---- small parts ------------------------------------------------------------------------
 
     private Button DeleteButton(VoiceLine l)
@@ -927,12 +1513,10 @@ public partial class VoiceLinesWindow : Window
 
     private static Control Field(string label, Control content)
     {
-        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("90,*"), Margin = new Avalonia.Thickness(0, 2, 0, 0) };
-        grid.Children.Add(new TextBlock { Text = label, Foreground = Palette.Muted, VerticalAlignment = VerticalAlignment.Top, Margin = new Avalonia.Thickness(0, 6, 0, 0) });
-        Grid.SetColumn(content, 1);
-        content.HorizontalAlignment = HorizontalAlignment.Left;
-        grid.Children.Add(content);
-        return grid;
+        var panel = new StackPanel { Spacing = 5, Margin = new Avalonia.Thickness(0, 4, 0, 0) };
+        panel.Children.Add(new TextBlock { Text = label, FontWeight = FontWeight.SemiBold, Foreground = Palette.Fg });
+        panel.Children.Add(content);
+        return panel;
     }
 
     private static TextBlock Muted(string text) =>

@@ -61,6 +61,10 @@ public partial class MainWindow
             new("Build mod", () => _ = BuildModAsync(), Key: true,
                 Hint: "Rebuild every .bnk that embeds a staged or muted sound and package the mod for ~mods: " +
                       "a .pak, or, with new voice lines, the .utoc/.ucas/.pak bundle they need."),
+            new("Languages: " + (_languagesOnButton = VoiceLanguagesShown()), null,
+                Hint: "Which languages Build mod changes voice lines in. Replace a line once and it goes onto the same line in " +
+                      "every ticked language. Sound effects and music have no language and always change for everyone.",
+                Menu: VoiceLanguageMenu()),
             new("Install to ~mods", () => _ = InstallLastBuildAsync(),
                 Hint: "Copy what the last build made into the game's ~mods folder, in a folder named after the project."),
             new("Staging", null, Hint: "Put audio on sounds, or take it off again.", Menu:
@@ -528,14 +532,19 @@ public partial class MainWindow
     {
         if (Session?.Provider is null) { Say("load the game first."); return; }
         if (await BuildOnModRefused()) return;
+        await BuildInto(null);
+    }
 
+    /// <summary>The build itself, into a folder already picked or, with none, the one asked for.</summary>
+    private async Task BuildInto(string folder)
+    {
         // New voice lines' audio is staged like any sound's, but it belongs to no bank yet:
         // it goes to BuildVoiceLines after the regular build, never into it, where the
         // checks below would rightly find its ids in no .bnk at all.
         // An added sound's audio the same: it goes into its event's bank after the regular build.
         var lineIds = _project.VoiceLines.Select(l => l.MediaId).ToHashSet();
         var hasLines = _project.VoiceLines.Count > 0;
-        var hasLayers = _project.Layers.Count > 0;
+        var hasLayers = _project.Layers.Count + _project.Playbacks.Count > 0;
         var regular = _pending.Where(p => !lineIds.Contains(p.MediaId) && !IsNewMedia(p.MediaId)).ToList();
 
         // A mute is a build instruction, not a test-build one: silencing a line you do
@@ -546,11 +555,11 @@ public partial class MainWindow
         // staged file carries its own media id and the id says which .bnk it belongs in,
         // so a folder of named wems may even span characters -- which no single skin
         // selection could express.
-        if (regular.Count == 0 && mutedIds.Count == 0 && !hasLines && !hasLayers)
+        if (regular.Count == 0 && mutedIds.Count == 0 && !hasLines && !hasLayers && (_buildLevels ?? LevelsSet()).Count == 0)
         {
             Say(PickedSkin is null
-                ? "nothing to build -- stage audio with \"Set replacement…\", or pick a skin and mute something (right-click > Mute)."
-                : "nothing to build -- stage audio with \"Set replacement…\", or mute a sound (right-click > Mute).");
+                ? "nothing to build -- stage audio with \"Set replacement…\", set a volume, or pick a skin and mute something (right-click > Mute)."
+                : "nothing to build -- stage audio with \"Set replacement…\", set a volume, or mute a sound (right-click > Mute).");
             return;
         }
         if (regular.Count > 0 && PickedSkin is null && !Session.BankIndexReady)
@@ -559,7 +568,7 @@ public partial class MainWindow
             return;
         }
 
-        var outRoot = BuildFolderForShot ?? await PickFolder("Output folder for the mod");
+        var outRoot = folder ?? BuildFolderForShot ?? await PickFolder("Output folder for the mod");
         if (outRoot is null) return;
         _lastBuilt.Clear();
         _lastBuiltRoot = outRoot;
@@ -577,7 +586,7 @@ public partial class MainWindow
         {
             // Said, not swallowed: the button discards this task, so an escape would leave the
             // status line on "building..." for good.
-            Say("build failed: " + ex.Message);
+            Say("build failed: " + Trouble.Of(ex));
         }
         finally
         {
@@ -588,16 +597,38 @@ public partial class MainWindow
 
     private async Task BuildModInto(string outRoot, string work, List<PendingWem> regular, HashSet<uint> mutedIds, bool hasLines)
     {
-        // Only new lines or added sounds: there is no regular build to make first.
+        var languages = _project.VoiceLanguages.ToList();
+        var set = _buildLevels ?? LevelsSet();
+        // Muting wins over any level: there is no useful gain to apply to silence.
+        foreach (var id in mutedIds) set.Remove(id);
+        var modBanks = BuildModBankPaths(set.Keys).ToList();
+        var levelNotes = new List<string>();
+        var levels = SoundLevels.Plan.None;
+        if (set.Count > 0)
+        {
+            var read = await Working("finding the sounds whose volume is set", () =>
+            {
+                var plan = SoundLevels.For(Session, set, languages, modBanks);
+                return (Plan: plan, Regular: ScaleMusic(regular, plan, mutedIds, levelNotes));
+            });
+            if (read.Plan is null) return;   // Working has already said why
+            (levels, regular) = read;
+        }
+
+        // Only new lines, added sounds or levels: there is no regular build to make first.
         if (regular.Count == 0 && mutedIds.Count == 0)
         {
             var only = new List<string>();
             var layered = await AddLayersToBuild(outRoot, work, only, freshLog: true);
             if (layered is null) return;
-            var said = layered.Length > 0 ? layered + "Details in build-log.txt." : "";
+            if (layered.Length == 0 && File.Exists(Path.Combine(outRoot, "build-log.txt"))) File.Delete(Path.Combine(outRoot, "build-log.txt"));
+            var levelled = await SetLevels(outRoot, work, only, levels, [], levelNotes);
+            if (levelled is null) return;
+            if (only.Count == 0 && !hasLines) { Say("nothing to build: every sound is already at the volume set. " + levelled); return; }
+            var said = layered.Length + levelled.Length > 0 ? layered + levelled + "Details in build-log.txt." : "";
             if (Config.SplitModsByGroup || HasPakNameList) await PackGroups(outRoot, work, only, said);
             else if (hasLines) await BuildVoiceLines(outRoot, work, only);
-            else await PackOne(outRoot, work, only, $"{_project.Layers.Count} added sound(s)", said);
+            else await PackOne(outRoot, work, only, $"{only.Count} file(s)", said);
             return;
         }
 
@@ -645,26 +676,32 @@ public partial class MainWindow
         // Without a skin there is no "inside" to be outside of: the staged ids define
         // the scope by themselves, so the question does not arise.
         var skinBanks = skin?.Banks.Select(b => b.Path).ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
-        List<string> outside = skin is null ? [] : bankPaths.Where(p => !skinBanks.Contains(p)).ToList();
+        // The skin's voice banks in the other languages are the skin's too.
+        foreach (var b in skinBanks.ToList())
+            foreach (var l in GameSession.Languages)
+                if (VoiceLanguages.BankIn(b, l) is { } same) skinBanks.Add(same);
+        List<string> outside = skin is null ? [] : bankPaths.Union(levels.Banks.Keys, StringComparer.OrdinalIgnoreCase)
+                                                             .Where(p => !skinBanks.Contains(p)).ToList();
         var scopeNote = skin is null
             ? $"scope: {bankPaths.Count} .bnk(s), from the staged media ids."
             : "";
 
+        var keepToSkin = false;
         if (outside.Count > 0)
         {
             // Muted ids belong in this list as much as staged ones: a mute reaches every
             // bank the media sits in, and a build with nothing staged at all can be the
             // one that asks this question. Listing only the staged ids left the dialog
             // naming a number and then showing nothing under it.
-            var shared = regular.Select(p => p.MediaId).Concat(mutedIds).Distinct()
+            var shared = regular.Select(p => p.MediaId).Concat(mutedIds).Concat(levels.ByMedia.Keys).Distinct()
                 .Select(id => (Id: id, In: Session.BanksForMedia(id).Count))
                 .Where(x => x.In > 1)
                 .OrderByDescending(x => x.In)
                 .Select(x => $"  {x.Id} in {x.In} .bnk files")
                 .Take(10).ToList();
 
-            var inside = bankPaths.Count - outside.Count;
-            var answer = await AskScope("This media is shared",
+            var inside = bankPaths.Union(levels.Banks.Keys, StringComparer.OrdinalIgnoreCase).Count() - outside.Count;
+            var answer = _scopeAnswer ?? await AskScope("This media is shared",
                 $"{outside.Count} .bnk(s) outside {skin.SkinId} also embed the media you are changing:" +
                 Environment.NewLine + Environment.NewLine +
                 string.Join(Environment.NewLine, shared) + Environment.NewLine + Environment.NewLine +
@@ -674,7 +711,9 @@ public partial class MainWindow
                 "Rebuild all", "This skin only");
 
             if (answer < 0) { Say("build cancelled."); return; }
-            if (answer == 1) bankPaths.RemoveWhere(p => !skinBanks.Contains(p));
+            if (_buildLevels is not null) _scopeAnswer = answer;
+            keepToSkin = answer == 1;
+            if (keepToSkin) bankPaths.RemoveWhere(p => !skinBanks.Contains(p));
             scopeNote = answer == 0
                 ? $"scope: every .bnk containing a staged media ({bankPaths.Count})."
                 : $"scope: this skin only ({bankPaths.Count}); {outside.Count} other .bnk(s) left stale.";
@@ -687,18 +726,45 @@ public partial class MainWindow
         // Both lists can name the same media, and the builder resolves it one way: a
         // staged file wins over a mute, because staging audio onto a sound you silenced
         // earlier is plainly a change of mind. Nothing here has to sort them out first.
-        var staged = regular;
+        var leftOut = keepToSkin ? outside : [];
+        var baseBanks = BuildModBase();
+        var spoken = "";
         var built = await Working(bankPaths.Count > 0 ? $"building {bankPaths.Count} .bnk(s)"
                                                      : $"writing {regular.Count} audio file(s)", () =>
-            ModBuilder.Build(Session, skin, staged, work, bankPaths,
-                             prefetchMode: false, muted: mutedIds, baseBanks: BuildModBase()));
+        {
+            var plan = VoiceLanguages.For(Session, regular, mutedIds, languages, leftOut);
+            // A bank of another ticked language is that language's to build, from its own list.
+            foreach (var part in plan.Parts)
+                bankPaths.RemoveWhere(b => string.Equals(GameSession.LanguageOf(b), part.Language, StringComparison.OrdinalIgnoreCase));
+            var total = ModBuilder.Build(Session, skin, plan.Pending, work, bankPaths,
+                                         prefetchMode: false, muted: plan.Muted, baseBanks: baseBanks);
+            foreach (var part in plan.Parts)
+            {
+                var r = ModBuilder.Build(Session, null, part.Pending, work, part.Banks,
+                                         muted: part.Muted, baseBanks: baseBanks, language: part.Language);
+                File.AppendAllLines(Path.Combine(work, "build-log.txt"), part.Notes.Select(n => "  NOTE  " + n));
+                total = total with
+                {
+                    Banks = total.Banks + r.Banks, Loose = total.Loose + r.Loose, Muted = total.Muted + r.Muted,
+                    Retimed = total.Retimed + r.Retimed, Outputs = [.. total.Outputs.Union(r.Outputs, StringComparer.OrdinalIgnoreCase)],
+                };
+                spoken += $"{VoiceLanguages.Name(part.Language)}: {part.Matched} matching line(s)" +
+                          (part.Notes.Count > 0 ? $", {part.Notes.Count} note(s)" : "") + ". ";
+            }
+            if (plan.Parts.Count == 0 && languages.Count == 0 && bankPaths.Any(b => GameSession.LanguageOf(b) is not null))
+                spoken = $"Voice lines changed in {VoiceLanguages.Name(Session.Language)} only (Languages adds others). ";
+            return total;
+        });
         if (built is null) return;   // Working has already said why
         if (File.Exists(Path.Combine(work, "build-log.txt")))
             File.Copy(Path.Combine(work, "build-log.txt"), Path.Combine(outRoot, "build-log.txt"), true);
         var layeredNote = await AddLayersToBuild(outRoot, work, built.Outputs, freshLog: !File.Exists(Path.Combine(work, "build-log.txt")));
         if (layeredNote is null) return;
 
-        var summary = (built.Muted > 0 ? $"{built.Muted} muted. " : "") + layeredNote +
+        var levelledNote = await SetLevels(outRoot, work, built.Outputs, levels, leftOut, levelNotes);
+        if (levelledNote is null) return;
+
+        var summary = levelledNote + spoken + (built.Muted > 0 ? $"{built.Muted} muted. " : "") + layeredNote +
                       (built.Retimed > 0
                           ? $"{built.Retimed} clip(s) are not the length their .bnk states, which its timing " +
                             "still describes. " : "") +
@@ -845,7 +911,7 @@ public partial class MainWindow
     {
         if (!HasPakNameList) return null;
         try { return PakNameList.Read(PakNameListPath); }
-        catch (Exception ex) { Say($"the pak name list could not be read ({ex.Message}); building without it."); return null; }
+        catch (Exception ex) { Say($"the pak name list could not be read ({Trouble.Of(ex)}); building without it."); return null; }
     }
 
     /// <summary>Pick a SoundKit 0-PAK-NAME-LIST.txt for Build mod to sort by, or stop using the one set.</summary>
@@ -864,7 +930,7 @@ public partial class MainWindow
         if (file is null) return;
         PakNameList list;
         try { list = PakNameList.Read(file); }
-        catch (Exception ex) { Say($"could not read {Path.GetFileName(file)}: {ex.Message}"); return; }
+        catch (Exception ex) { Say($"could not read {Path.GetFileName(file)}: {Trouble.Of(ex)}"); return; }
         if (list.Rules.Count == 0) { Say($"{Path.GetFileName(file)} has no rules (<search>:<folder>:<pakname>)."); return; }
         Config.PakNameList = file;
         Config.Save();
@@ -872,6 +938,61 @@ public partial class MainWindow
         Say($"Build mod now sorts its output by {Path.GetFileName(file)}: {list.Rules.Count} rule(s)" +
             (list.Skipped.Count > 0 ? $", {list.Skipped.Count} line(s) skipped as malformed" : "") + ".");
     }
+
+    // ---- languages ----------------------------------------------------------------------------
+
+    /// <summary>The languages this project's voice changes go into: the ticked ones and always the open one.</summary>
+    private List<string> VoiceLanguagesPicked() =>
+        [.. GameSession.Languages.Where(l => l.Equals(Config.Language, StringComparison.OrdinalIgnoreCase) ||
+                                             _project.VoiceLanguages.Contains(l, StringComparer.OrdinalIgnoreCase))];
+
+    /// <summary>What the toolbar button says now, so a project change redraws it only when that is out of date.</summary>
+    private string _languagesOnButton;
+
+    private string VoiceLanguagesShown() =>
+        VoiceLanguagesPicked() is var picked && picked.Count == GameSession.Languages.Length ? "all"
+            : string.Join(" + ", picked.Select(VoiceLanguages.Name));
+
+    private List<ToolButton> VoiceLanguageMenu()
+    {
+        var picked = VoiceLanguagesPicked();
+        var all = picked.Count == GameSession.Languages.Length;
+        return
+        [
+            new("All languages", () => SetVoiceLanguages(all ? [] : GameSession.Languages), Checked: all,
+                Hint: "Whichever voice language a player uses, they hear your lines."),
+            ToolButton.Separator,
+            .. GameSession.Languages.Select(l =>
+            {
+                var open = l.Equals(Config.Language, StringComparison.OrdinalIgnoreCase);
+                var on = picked.Contains(l);
+                return new ToolButton(VoiceLanguages.Name(l) + (open ? " (open now)" : ""),
+                    open ? ShowToolbar : () => SetVoiceLanguages(on ? picked.Where(x => x != l) : picked.Append(l)), Checked: on,
+                    Hint: open ? "The language you are working in is always built. Setup > Language changes it."
+                               : $"Put your voice changes onto the same lines in {VoiceLanguages.Name(l)}. For different audio there, " +
+                                 "open that language on Setup and stage files on its lines; those are used instead.");
+            }),
+        ];
+    }
+
+    private void SetVoiceLanguages(IEnumerable<string> languages)
+    {
+        var picked = languages.ToList();
+        // Only the open one ticked is the same as nothing chosen, and stays right when another is opened.
+        _project.VoiceLanguages = picked.All(l => l.Equals(Config.Language, StringComparison.OrdinalIgnoreCase)) ? [] : picked;
+        _project.Touch();
+        RefreshProjectLabel();
+        ShowToolbar();
+        Say($"Build mod changes voice lines in {string.Join(", ", VoiceLanguagesPicked().Select(VoiceLanguages.Name))}.");
+    }
+
+    /// <summary>The render harness: the Languages dropdown, ticked.</summary>
+    internal void ClearStagedForShot()
+    {
+        foreach (var p in _pending.Where(p => _project.Layers.All(l => l.MediaId != p.MediaId)).ToList()) _pending.Remove(p);
+    }
+
+    internal void SetVoiceLanguagesForShot(params string[] languages) => SetVoiceLanguages(languages);
 
     private void ToggleSplit()
     {
@@ -960,7 +1081,7 @@ public partial class MainWindow
     /// </summary>
     private BankBase BuildModBase() =>
         !Mods.Any ? BankBase.None
-        : new BankBase(Mods.All.Select(e => new KeyValuePair<string, byte[]>(e.Stem, e.Bank.Bytes)));
+        : BankBase.Of(Mods);
 
     /// <summary>
     /// True when the author backed out of building on top of a loaded mod. Worth saying
@@ -1009,9 +1130,17 @@ public partial class MainWindow
     {
         if (!Mods.Any || Session?.Provider is null) yield break;
         var want = ids.ToHashSet();
-        foreach (var entry in Mods.All)
+        foreach (var entry in Mods.AllLanguages)
         {
             if (!entry.Sounds.Rows.Any(r => want.Contains(r.MediaId))) continue;
+            // Another language's copy counts only for a sound that is that language's alone.
+            if (GameSession.LanguageOf(entry.Bank.MountedAt) is { } l && !l.Equals(Session.Language, StringComparison.OrdinalIgnoreCase))
+            {
+                if (Session.Bank(entry.Bank.MountedAt.TrimStart('/')) is { } there &&
+                    entry.Sounds.Rows.Any(r => want.Contains(r.MediaId) && Session.BanksForMedia(r.MediaId).Contains(there.Path, StringComparer.OrdinalIgnoreCase)))
+                    yield return there.Path;
+                continue;
+            }
             if (BuildGamePathForStem(entry.Stem) is { } path) yield return path;
         }
     }
@@ -1108,12 +1237,8 @@ public partial class MainWindow
     }
 
     /// <summary>
-    /// Write banks with every level applied. The output folder carries the bulk level,
-    /// so exporting at 1.0, 0.8 and 0.6 gives three folders rather than one overwritten
-    /// three times.
-    ///
-    /// Each sound is scaled from the audio the game shipped, never from the last
-    /// result, so setting a level twice does not compound two lossy round trips.
+    /// Build mod once per bulk level: the whole mod, replacements and all, with the level in its
+    /// name, so 1.0, 0.8 and 0.6 give three mods rather than one overwritten three times.
     /// </summary>
     private async Task BuildVolumesAsync()
     {
@@ -1125,11 +1250,14 @@ public partial class MainWindow
         // Each level stands in for the bulk level once: what was set by hand keeps its own.
         var bulkLevels = await AskLevels(_bulkVolume);
         if (bulkLevels is null) return;
-        var plans = bulkLevels.Select(bulk => (Bulk: bulk, Levels: Sounds.Rows
-                .Where(r => Math.Abs(r.EffectiveVolume(bulk) - 1.0) > 0.001)
-                .GroupBy(r => r.MediaId)
-                .ToDictionary(g => g.Key, g => g.First().EffectiveVolume(bulk))))
-            .ToList();
+        // The open list follows the bulk level whether or not one was set on it before.
+        var plans = bulkLevels.Select(bulk =>
+        {
+            var levels = LevelsSet(bulk);
+            foreach (var row in Sounds.Rows.Where(row => !row.VolumeByHand))
+                if (Math.Abs(bulk - 1.0) > 0.001 || Mods.Any) levels[row.MediaId] = bulk;
+            return (Bulk: bulk, Levels: levels);
+        }).ToList();
         var nothing = plans.Where(p => p.Levels.Count == 0).Select(p => VolumeTool.Label(p.Bulk)).ToList();
         plans.RemoveAll(p => p.Levels.Count == 0);
         if (plans.Count == 0)
@@ -1141,93 +1269,146 @@ public partial class MainWindow
 
         var folder = BuildFolderForShot ?? await PickFolder("Output folder for the volume build");
         if (folder is null) return;
-        Directory.CreateDirectory(folder);
 
-        // Muting wins over any level: there is no useful gain to apply to silence.
-        var muted = Sounds.Rows.Where(r => r.Muted).Select(r => r.MediaId).ToHashSet();
-        var vgm = Config.VgmstreamPath;
-        var context = Sounds;
-        var baseBanks = BuildModBase();
-        // The builder reads the loose files on its own threads; the window's set can change meanwhile.
-        var looseNow = Mods.LooseSnapshot();
         var built = new List<string>();
-        var legend = new List<VolumeBankBuilder.Row>();
-        foreach (var (bulk, levels) in plans)
+        _scopeAnswer = null;
+        try
         {
-            var banks = BanksForVolume(levels.Keys.ToList());
-            // A sound no bank embeds is scaled as its loose file instead.
-            var looseIds = levels.Keys.Concat(muted).Where(id => Session.BanksForMedia(id).Count == 0).Distinct().ToList();
-            if (banks.Count == 0 && looseIds.Count == 0) { Say("none of those sounds are in a .bnk we can rewrite."); return; }
-            var language = Session.Language;
-            var label = VolumeTool.Label(bulk);
-            var outputBase = Path.Combine(folder, ModBaseName(label));
-            // The banks are written where nothing ships from; the .pak made from them is the mod.
-            var work = Path.Combine(Path.GetTempPath(), "XzoundWave", "volume-" + Guid.NewGuid().ToString("N"));
-            try
+            foreach (var (bulk, levels) in plans)
             {
-                var result = await Working($"{label}: scaling {levels.Count} sound(s) across {banks.Count} .bnk(s)", () =>
-                {
-                    var r = VolumeBankBuilder.Build(Session, banks, id => levels.GetValueOrDefault(id, 1.0), work,
-                                                    context, vgm,
-                                                    // The builder runs off the drawing thread, so its progress
-                                                    // has to be handed back to that thread rather than set here.
-                                                    m => Dispatcher.UIThread.Post(() => Say(m)),
-                                                    muted, baseBanks, looseIds,
-                                                    id => looseNow.LooseFor(id, language) is { Changed: true } l
-                                                        ? new VolumeBankBuilder.LooseSource(l.MountedAt, l.Bytes) : null);
-                    var files = Directory.GetFiles(work, "*", SearchOption.AllDirectories)
-                                         .Select(f => Path.GetRelativePath(work, f))
-                                         .Where(f => f.Replace('\\', '/').StartsWith("Marvel/", StringComparison.OrdinalIgnoreCase))
-                                         .ToList();
-                    var (ok, message) = ModPackager.PackagePak(work, files, outputBase);
-                    if (!ok) throw new InvalidDataException(message);
-                    // A bundle an earlier build left under this name would load beside the .pak.
-                    foreach (var e in new[] { ".utoc", ".ucas" }) if (File.Exists(outputBase + e)) File.Delete(outputBase + e);
-                    var legendFile = Path.Combine(work, "volume-legend.csv");
-                    if (File.Exists(legendFile)) File.Copy(legendFile, outputBase + "-volume-legend.csv", true);
-                    return r;
-                });
-                if (result is null) return;   // Working has already said why
-                built.Add($"{Path.GetFileName(outputBase)}.pak ({result.Scaled} scaled{(result.Failed > 0 ? $", {result.Failed} failed" : "")})");
-                legend.AddRange(result.Legend);
+                _buildLabel = VolumeTool.Label(bulk);
+                _buildLevels = levels;
+                _lastBuilt.Clear();
+                await BuildInto(folder);
+                // A level that wrote nothing has said why, and that line stays.
+                if (_lastBuilt.Count == 0) return;
+                built.AddRange(_lastBuilt.Where(f => f.EndsWith(".pak", StringComparison.OrdinalIgnoreCase)).Select(Path.GetFileName));
+                var log = Path.Combine(folder, "build-log.txt");
+                if (File.Exists(log)) File.Move(log, Path.Combine(folder, _buildLabel + "-build-log.txt"), overwrite: true);
             }
-            finally
-            {
-                try { if (Directory.Exists(work)) Directory.Delete(work, true); }
-                catch (IOException) { } catch (UnauthorizedAccessException) { }
-            }
+        }
+        finally
+        {
+            (_buildLabel, _buildLevels, _scopeAnswer) = (null, null, null);
+            // The same mod several times over: Install to ~mods would put them all in at once.
+            _lastBuilt.Clear();
         }
 
         Say($"volume build -> {folder}: {string.Join(", ", built)}" +
             (nothing.Count > 0 ? $"; {string.Join(", ", nothing)} skipped, every sound at 1.0 there" : "") +
-            ". Copy the level you want into ~mods; the levels in <name>-volume-legend.csv.");
-
-        // Clipping is the one thing that makes a louder mod sound broken rather than
-        // louder, so it is put in front of someone rather than left in the log.
-        var clipping = legend.Where(r => r.ClippedPercent > 0.1)
-                             .OrderByDescending(r => r.ClippedPercent).ToList();
-        if (clipping.Count > 0)
-            await Tell("Some sounds clipped",
-                $"{clipping.Count} sound(s) clipped at these levels. Loudest first:" +
-                Environment.NewLine + Environment.NewLine +
-                string.Join(Environment.NewLine, clipping.Take(12).Select(r =>
-                    $"  {r.MediaId}  {r.Gain:0.0##}x  {r.ClippedPercent:0.0}% of samples  {r.Events}")) +
-                (clipping.Count > 12 ? $"{Environment.NewLine}  … and {clipping.Count - 12} more" : "") +
-                Environment.NewLine + Environment.NewLine +
-                "Lower the level and build again; the originals are untouched, so nothing was lost.");
+            ". Each is the whole mod at that level: copy the one you want into ~mods.");
     }
 
-    /// <summary>Banks embedding any of these ids -- the only ones worth rewriting.</summary>
-    private List<string> BanksForVolume(IReadOnlyCollection<uint> ids)
+    /// <summary>What a build at one of several levels adds to its mods' names; null for Build mod itself.</summary>
+    private string _buildLabel;
+
+    /// <summary>The levels of a build at one of several levels; null for Build mod, which uses the ones set.</summary>
+    private Dictionary<uint, double> _buildLevels;
+
+    /// <summary>The answer to "This media is shared", kept for the rest of the levels of one volume build.</summary>
+    private int? _scopeAnswer;
+
+    /// <summary>
+    /// Every level set in this project, by medium: the Vol column of every bank it has touched, not
+    /// only the one on screen. A sound at the game's own level is left out, except over a loaded
+    /// mod, whose level for it 1.0 takes back.
+    /// </summary>
+    /// <param name="bulk">stands in for the bulk level on whatever was not set by hand</param>
+    private Dictionary<uint, double> LevelsSet(double? bulk = null)
     {
-        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var id in ids)
-            foreach (var b in Session.BanksForMedia(id)) paths.Add(b);
-        foreach (var b in BuildModBankPaths(ids)) paths.Add(b);
-        // Without the global index, fall back to the picked skin's own banks.
-        if (paths.Count == 0 && !Session.BankIndexReady && PickedSkin is not null)
-            foreach (var b in PickedSkin.Banks) paths.Add(b.Path);
-        return paths.ToList();
+        var levels = new Dictionary<uint, double>();
+        void Take(uint media, double? volume, bool byHand)
+        {
+            var gain = byHand ? volume : bulk ?? volume;
+            if (gain is { } g) levels[media] = g;
+        }
+        foreach (var n in _project.Notes.Where(n => n.Volume is not null)) Take(n.MediaId, n.Volume, n.VolumeByHand);
+        foreach (var r in Sounds?.Rows ?? []) Take(r.MediaId, r.Volume, r.VolumeByHand);
+        // A level an open mod carries and the list no longer shows was given back: the game's own again.
+        foreach (var r in Mods.AllLanguages.SelectMany(e => e.Sounds?.Rows ?? []).Where(r => r.ModVolume is not null))
+            levels.TryAdd(r.MediaId, r.Volume ?? 1.0);
+        if (!Mods.Any)
+            foreach (var id in levels.Where(l => Math.Abs(l.Value - 1.0) <= 0.001).Select(l => l.Key).ToList()) levels.Remove(id);
+        return levels;
+    }
+
+    /// <summary>
+    /// Music has no Sound to set a level on: its audio is scaled instead, the staged file where there
+    /// is one and the game's where not. The rest of what is staged is handed back as it is.
+    /// </summary>
+    private List<PendingWem> ScaleMusic(List<PendingWem> regular, SoundLevels.Plan levels, IReadOnlySet<uint> muted, List<string> log)
+    {
+        var made = regular.ToList();
+        foreach (var id in levels.Tracks.Where(id => !muted.Contains(id)))
+        {
+            var gain = levels.ByMedia[id];
+            if (Math.Abs(gain - 1.0) <= 0.001) continue;
+            var at = made.FindIndex(p => p.MediaId == id);
+            var wem = at >= 0 ? made[at].Payload ?? File.ReadAllBytes(made[at].FullPath) : ShippedClip(id);
+            if (wem is null || VolumeTool.Scale(wem, gain, Config.VgmstreamPath) is not { } scaled)
+            {
+                log.Add($"  LEVEL NOT SET  music {id}: its audio could not be read.");
+                continue;
+            }
+            var item = PendingWem.ForMedia(id, at >= 0 ? made[at].FullPath : $"{id}.wem", scaled.Bytes, $"at {gain:0.0##}x", "");
+            if (at >= 0) made[at] = item; else made.Add(item);
+            log.Add($"  LEVEL {gain:0.0##}x  music {id}: audio scaled" +
+                    (scaled.ClippedPercent > 0.1 ? $", {scaled.ClippedPercent:0.0}% of it clipped -- lower the level" : ""));
+        }
+        return made;
+    }
+
+    /// <summary>The whole of a clip the game ships: its loose file, or the bank's when that is all there is.</summary>
+    private byte[] ShippedClip(uint id)
+    {
+        try
+        {
+            if ((Session.LooseMedia(id, Session.Language) ?? Session.LooseMedia(id))?.Read() is { } loose) return loose;
+            return Session.BanksForMedia(id).FirstOrDefault() is { } bank ? HircBank.Parse("clip", Session.Bank(bank).Read()).MediaBytes(id) : null;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException) { return null; }
+    }
+
+    /// <summary>What banks were before their levels, for the new voice lines, which copy a Sound and must not copy its level.</summary>
+    private Dictionary<string, byte[]> _unlevelled = [];
+
+    /// <summary>The levels of the build now running, for the new voice lines added at the end of it.</summary>
+    private SoundLevels.Plan _levelsNow = SoundLevels.Plan.None;
+    private IReadOnlyCollection<string> _levelsSkipped = [];
+
+    /// <summary>Put the levels into what the build has written; what to say about it, or null when it failed.</summary>
+    private async Task<string> SetLevels(string outRoot, string work, List<string> outputs, SoundLevels.Plan levels,
+                                         IReadOnlyCollection<string> skip, List<string> notes)
+    {
+        _unlevelled = [];
+        (_levelsNow, _levelsSkipped) = (levels, skip);
+        if (!levels.Any) return "";
+        var baseBanks = BuildModBase();
+        var loose = _buildLevels is null ? [] : Mods.LooseFiles.Where(l => l.Changed && levels.ByMedia.ContainsKey(l.Id)).ToList();
+        var r = await Working($"setting {levels.ByMedia.Count} level(s)", () =>
+        {
+            var done = SoundLevels.Apply(Session, levels, work, outputs, baseBanks, skip);
+            // One mod per level replaces the mod it was built on, so that mod's own audio files go along.
+            foreach (var l in loose)
+            {
+                var rel = l.MountedAt.Replace('\\', '/').TrimStart('/');
+                if (outputs.Any(o => o.Replace('\\', '/').Equals(rel, StringComparison.OrdinalIgnoreCase))) continue;
+                var to = Path.Combine(work, rel.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                File.WriteAllBytes(to, l.Bytes);
+                done.Outputs.Add(rel);
+            }
+            File.AppendAllLines(Path.Combine(outRoot, "build-log.txt"), notes.Concat(done.Log));
+            return done;
+        });
+        if (r is null) return null;
+        _unlevelled = r.Before;
+        foreach (var o in r.Outputs)
+            if (!outputs.Any(x => x.Replace('\\', '/').Equals(o, StringComparison.OrdinalIgnoreCase))) outputs.Add(o);
+        var music = notes.Count(n => n.StartsWith("  LEVEL ") && !n.StartsWith("  LEVEL NOT"));
+        var failed = r.Failed + notes.Count - music;
+        return (r.Sounds + music > 0 ? $"Volume set on {r.Sounds + music} sound(s). " : "") +
+               (failed > 0 ? $"Volume NOT set on {failed}, see the log. " : "");
     }
 
     // ---- the two small dialogs this tab needs -------------------------------
@@ -1262,8 +1443,7 @@ public partial class MainWindow
         var hint = new TextBlock
         {
             Text = "One .pak per level, e.g. 1.0; 0.8; 0.6. Sounds whose level you set by hand keep it in " +
-                   $"every one. Range {VolumeTool.MinGain:0.0##}-{VolumeTool.MaxGain:0.0#}; above 1.0 can clip, " +
-                   "and the build says how much.",
+                   $"every one. Range {VolumeTool.MinGain:0.0##}-{VolumeTool.MaxGain:0.0#}.",
             Foreground = Palette.Muted,
             TextWrapping = Avalonia.Media.TextWrapping.Wrap,
             MaxWidth = 420,
@@ -1336,7 +1516,7 @@ public partial class MainWindow
         var hint = new TextBlock
         {
             Text = $"1.0 leaves it alone. Range {VolumeTool.MinGain:0.0##}-{VolumeTool.MaxGain:0.0#}. " +
-                   "Above 1.0 can clip, and the build says how much. " + emptyMeans,
+                   "It sets how loud the game plays the sound, so nothing is re-encoded or clipped. " + emptyMeans,
             Foreground = Palette.Muted,
             TextWrapping = Avalonia.Media.TextWrapping.Wrap,
             MaxWidth = 420,
@@ -1401,8 +1581,12 @@ public partial class MainWindow
     /// or do not build at all.
     /// </summary>
     /// <returns>0 for the first answer, 1 for the second, -1 for cancel.</returns>
+    /// <summary>The render harness's answer to a question of two choices: 0 the first, 1 the second.</summary>
+    internal Func<string, int> ScopeForShot;
+
     private async Task<int> AskScope(string title, string body, string first, string second)
     {
+        if (ScopeForShot is { } scripted) return scripted(title);
         var choice = -1;
         var a = new Button { Content = first, MinWidth = 120 };
         var b = new Button { Content = second, MinWidth = 120 };

@@ -51,6 +51,53 @@ public partial class MainWindow
     internal GameSession CurrentSession => _session;
     internal IReadOnlyCollection<PendingWem> StagedFiles => _pending;
 
+    // ---- the voice-lines window's way to a sound's audio, whatever is in the list here ---------
+
+    /// <summary>The hero whose node is picked in the tree, or null.</summary>
+    internal string PickedHero => _picked.Select(n => n.CharId).FirstOrDefault(id => id is not null);
+
+    internal string SaidLast => Status.Text;
+
+    internal Task StageVoice(uint media, string path, string name) =>
+        StageOnto(path, [new SoundRow { MediaId = media, EventName = name, Codec = "VORBIS", Kind = "VO" }]);
+
+    internal void UnstageVoice(uint media)
+    {
+        foreach (var p in _pending.Where(p => p.MediaId == media).ToList()) _pending.Remove(p);
+        MarkStagedRows();
+        BuildRedraw();
+    }
+
+    /// <summary>
+    /// What Play would play for a voice line: its staged file, else an open mod's copy, else the
+    /// game's. Null when there is none.
+    /// </summary>
+    internal byte[] VoiceBytes(uint media, string bankPath, bool original)
+    {
+        if (!original && _pending.FirstOrDefault(p => p.MediaId == media) is { } staged)
+            return staged.Payload ?? (System.IO.File.Exists(staged.FullPath) ? System.IO.File.ReadAllBytes(staged.FullPath) : null);
+        if (bankPath is null) return null;
+        var row = new SoundRow { MediaId = media };
+        var game = AudioPreview.GameBytes(Session, row, bankPath);
+        if (original || !Mods.Any) return game;
+        byte[] In(byte[] bank) => bank is null ? null : ModUpdate.MediaIn(bank, media);
+        var held = In(BuildModBase().Read(Session, bankPath));
+        // The game's own entry can be the opening fragment of a streamed clip; only a changed one is the mod's.
+        return held is null || In(Session.Bank(bankPath)?.Read()) is { } own && own.AsSpan().SequenceEqual(held) ? game : held;
+    }
+
+    /// <returns>what was played, or why nothing was, for the status line</returns>
+    internal string PlayVoice(uint media, string bankPath, string name, bool original)
+    {
+        StopAutoplay(null);
+        if (VoiceBytes(media, bankPath, original) is not { Length: > 0 } data) return $"{name}: no audio found.";
+        var preview = Preview();
+        var wav = preview.Decode(data, media, out var err);
+        if (wav is null) return err;
+        preview.Play(wav, null, out _);
+        return $"Playing {name}{(original ? ", the game's own" : "")}{SilenceNote()}";
+    }
+
     /// <summary>Called by the voice-lines window when it changes a line.</summary>
     internal void VoiceLinesChanged()
     {
@@ -165,6 +212,8 @@ public partial class MainWindow
         BtnProject.Content = $"{_project.Title} ▾";
         ToolTip.SetTip(BtnProject, _project.IsSaved ? _project.Path : "Project not saved yet");
         Title = $"XzoundWave — {_project.Title}";
+        // The Build tab names the project's languages on a button.
+        if (Tabs.SelectedIndex == 2 && _languagesOnButton != VoiceLanguagesShown()) ShowToolbar();
     }
 
     // media id -> where it sat when it was staged (bank, Sound), worked out once per id.
@@ -457,7 +506,7 @@ public partial class MainWindow
             // Unsaved, whatever an earlier write in this same save managed.
             _project.Touch();
             RefreshProjectLabel();
-            Say("could not save the project: " + ex.Message);
+            Say("could not save the project: " + Trouble.Of(ex));
             await Tell("Could not save the project", ex.Message);
             return false;
         }
@@ -501,7 +550,7 @@ public partial class MainWindow
         try { _project = project = Project.Load(path); }
         catch (Exception ex)
         {
-            Say("could not open the project: " + ex.Message);
+            Say("could not open the project: " + Trouble.Of(ex));
             if (announce) await Tell("Could not open the project", ex.Message);
             return;
         }
@@ -597,7 +646,7 @@ public partial class MainWindow
     {
         if (_reopenTried) return;
         _reopenTried = true;
-        if (_project.IsDirty || _project.IsSaved || _project.VoiceLines.Count > 0 || _project.Layers.Count > 0 ||
+        if (_project.IsDirty || _project.IsSaved || _project.VoiceLines.Count > 0 || _project.Layers.Count + _project.Playbacks.Count > 0 ||
             _pending.Count > 0) return;
         if (!string.IsNullOrEmpty(_settings.LastProject) && File.Exists(_settings.LastProject))
             await OpenProject(_settings.LastProject, announce: false);
@@ -650,6 +699,8 @@ public partial class MainWindow
     /// <param name="tag">said between the name and the patch suffix, as in MyMod_Vol-0.8_9999999_P</param>
     private string ModBaseName(string tag = null)
     {
+        // One of several builds of the same mod, each at a level: the level is in every name.
+        if (_buildLabel is not null) tag = string.IsNullOrEmpty(tag) ? _buildLabel : tag + "_" + _buildLabel;
         var name = string.IsNullOrWhiteSpace(_project.Name) || _project.Name == "Untitled" ? "XzoundMod" : _project.Name;
         name = ModSafeName(name).Replace(':', '_').Replace('\\', '_').Replace('/', '_').Replace(' ', '_').Trim('_', '.');
         return (name.Length == 0 ? "XzoundMod" : name) + (string.IsNullOrEmpty(tag) ? "" : "_" + ModSafeName(tag)) + "_9999999_P";
@@ -690,9 +741,10 @@ public partial class MainWindow
         // A bank that never said its language folder (a bare .bnk) is taken as the active
         // language's, the same rule the regular build applies to it.
         var modBanks = new Dictionary<string, (byte[] Bytes, string From)>(StringComparer.OrdinalIgnoreCase);
-        foreach (var e in Mods.All)
+        foreach (var e in Mods.AllLanguages)
             if ((e.Bank.MountedAt ?? BuildGamePathForStem(e.Stem)) is { } at) modBanks[at] = (e.Bank.Bytes, e.SourceName ?? e.BankName);
         var fromMods = new List<string>();
+        var (levels, skipLevels, unlevelled, baseBanks) = (_levelsNow, _levelsSkipped, _unlevelled, BuildModBase());
         var audio = _pending.Where(p => lines.Any(l => l.MediaId == p.MediaId))
                             .ToDictionary(p => p.MediaId, p => new VoiceLineBuilder.Audio(p.Payload ?? File.ReadAllBytes(p.FullPath), p.Seconds ?? 0));
 
@@ -706,7 +758,10 @@ public partial class MainWindow
             {
                 var dest = Path.Combine(stage, rel);
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.Copy(Path.Combine(regularRoot, rel), dest, true);
+                // A bank whose levels are set goes in as it was before them: a new line copies one of its
+                // Sounds, and would copy that Sound's level too. They are set again once the lines are in.
+                if (unlevelled.TryGetValue(rel.Replace('\\', '/'), out var plain)) File.WriteAllBytes(dest, plain);
+                else File.Copy(Path.Combine(regularRoot, rel), dest, true);
             }
             var log = new List<string>();
             // Two voice sets of one hero share his voice bank: the second set's step finds the
@@ -739,6 +794,10 @@ public partial class MainWindow
                 log.AddRange(r.Log);
                 built.UnionWith(group.Select(l => l.VoiceId));
             }
+            if (levels.Any)
+                log.AddRange(SoundLevels.Apply(_session, levels, stage,
+                    [.. Directory.EnumerateFiles(stage, "*.bnk", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(stage, f))],
+                    baseBanks, skipLevels, onlyWritten: true).Log);
             log.AddRange(fromMods.Distinct().Select(m => "built on a loaded mod: " + m));
             // Packaged beside the stage and moved into place only when whole: a failed build
             // must not leave a broken bundle under the name of the last good one.

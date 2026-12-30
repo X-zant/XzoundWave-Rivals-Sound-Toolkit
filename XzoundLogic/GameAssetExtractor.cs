@@ -70,7 +70,7 @@ public sealed class GameAssetExtractor
         var bundle = new ZenToLegacyConverter(ctx, id).Convert();
 
         // The copy the game loads, per CUE4Parse and the session's read order.
-        if (_session.Provider.Files.TryGetValue(vfsPath, out var file) && _session.Provider.LoadPackage(file) is IoPackage pkg)
+        if (_session.EngineFile(vfsPath) is { } file && _session.Provider.LoadPackage(file) is IoPackage pkg)
         {
             var expected = pkg.ExportMap.Sum(e => (long)e.CookedSerialSize) + 4;   // + the legacy package tag
             if (bundle.ExportsData.Length != expected)

@@ -47,6 +47,18 @@ public static class Program
         if (xr >= 0 && args.Length > xr + 1)
             return Shot.TakeExtractRows(args[xr + 1]);
 
+        var al = Array.FindIndex(args, a => a.Equals("--shot-alternatives", StringComparison.OrdinalIgnoreCase));
+        if (al >= 0 && args.Length > al + 3)
+            return Shot.TakeAlternatives(args[al + 1], args[al + 2], args[al + 3]);
+        var vt = Array.FindIndex(args, a => a.Equals("--shot-voicetab", StringComparison.OrdinalIgnoreCase));
+        if (vt >= 0 && args.Length > vt + 2)
+            return Shot.TakeVoiceTab(args[vt + 1], args[vt + 2]);
+        var lv = Array.FindIndex(args, a => a.Equals("--shot-levels", StringComparison.OrdinalIgnoreCase));
+        if (lv >= 0 && args.Length > lv + 2)
+            return Shot.TakeLevels(args[lv + 1], args[lv + 2]);
+        var lg = Array.FindIndex(args, a => a.Equals("--shot-languages", StringComparison.OrdinalIgnoreCase));
+        if (lg >= 0 && args.Length > lg + 3)
+            return Shot.TakeLanguages(args[lg + 1], args[lg + 2], args[lg + 3]);
         var ly = Array.FindIndex(args, a => a.Equals("--shot-layers", StringComparison.OrdinalIgnoreCase));
         if (ly >= 0 && args.Length > ly + 2)
             return Shot.TakeLayers(args[ly + 1], args[ly + 2]);
@@ -151,6 +163,7 @@ public static class Program
                              mod: After(args, "--mod"));
         }
 
+        AppFiles.Secure();
         try
         {
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);

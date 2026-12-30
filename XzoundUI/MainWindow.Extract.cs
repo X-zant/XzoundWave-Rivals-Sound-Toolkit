@@ -69,7 +69,7 @@ public partial class MainWindow
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     failed++;
-                    problem ??= ex.Message;
+                    problem ??= Trouble.Of(ex);
                 }
             }
             return ((int Written, int Failed, string Last, string Problem)?)(written, failed, last, problem);

@@ -34,6 +34,24 @@ public static class CategoryTranslator
         ["选角语音"] = "hero select line",
         ["语音"] = "line",
 
+        // announcers
+        ["数字"] = "numbers",
+        ["个人死斗"] = "free for all",
+        ["新手关教学"] = "tutorial",
+        ["选角倒计时"] = "hero select countdown",
+        ["团队模式"] = "team mode",
+        ["新春庆典活动"] = "Lunar New Year event",
+        ["S2地狱火晚宴活动玩法"] = "season 2 Hellfire Gala event",
+        ["能源争夺模式新手教学"] = "Resource Rumble tutorial",
+        ["S3能源争夺活动玩法"] = "season 3 Resource Rumble event",
+        ["周年庆活动"] = "anniversary event",
+        ["18V18活动玩法"] = "18v18 event",
+        ["二周年活动"] = "second anniversary event",
+        ["复联四灭霸PVE"] = "Avengers: Endgame Thanos PvE",
+        ["复联三无限宝石PVE"] = "Avengers: Infinity War Infinity Stones PvE",
+        ["1v1对决玩法"] = "1v1 duel mode",
+        ["S4万圣节活动玩法"] = "season 4 Halloween event",
+
         // combat
         ["击败"] = "KO",
         ["特殊击败"] = "special KO",
@@ -176,7 +194,7 @@ public static class CategoryTranslator
     {
         var map = new Dictionary<(string, string), string>();
         var path = $"Marvel/Content/Localization/Game/{code}/Game.locres";
-        if (!session.Provider.Files.TryGetValue(path, out var f)) return map;
+        if (session.EngineFile(path) is not { } f) return map;
         try
         {
             using var ar = f.CreateReader();

@@ -97,6 +97,15 @@ public sealed class Project
     /// </summary>
     public List<ProjectLayer> Layers { get; set; } = [];
 
+    /// <summary>How events play their sounds, where the author changed it (<see cref="EventPlayback"/>).</summary>
+    public List<ProjectPlayback> Playbacks { get; set; } = [];
+
+    /// <summary>
+    /// The languages Build mod puts voice changes into (<see cref="VoiceLanguages"/>), by the
+    /// game's folder names. Empty, as in older files, means only the language that is open.
+    /// </summary>
+    public List<string> VoiceLanguages { get; set; } = [];
+
     /// <summary>
     /// Level applied to every sound that has not been set by hand. Kept on the project
     /// rather than per sound so "make the whole mod quieter" is one number, and so the

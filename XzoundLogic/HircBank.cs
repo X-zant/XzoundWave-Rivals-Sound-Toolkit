@@ -133,7 +133,8 @@ public sealed class HircBank
     public void AddMedia(uint id, byte[] payload) => Relayout(blobs =>
     {
         if (blobs.Any(b => b.Id == id)) throw new InvalidOperationException($"{Name} already embeds media {id}");
-        blobs.Add((id, payload));
+        // A wem an older XzoundWave wrote goes in repaired; its size does not change.
+        blobs.Add((id, Xzound.XzoundCore.Repair(payload)));
     });
 
     /// <summary>Take an embedded medium out again; the others keep their bytes and order.</summary>

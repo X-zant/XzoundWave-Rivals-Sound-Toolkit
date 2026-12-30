@@ -44,7 +44,10 @@ public partial class MainWindow
         // A failure to play used to be swallowed entirely, so "no sound" looked the
         // same as a broken decoder. Say it once, where someone is already looking.
         _preview.PlaybackFailed += msg =>
+        {
+            Trouble.Note("playback failed: " + msg);
             Dispatcher.UIThread.Post(() => Say("playback failed: " + msg));
+        };
 
         // Autoplay advances on this and nothing else. Durations are unknown until a
         // clip has been measured, and polling for "is it done yet" gets the gaps

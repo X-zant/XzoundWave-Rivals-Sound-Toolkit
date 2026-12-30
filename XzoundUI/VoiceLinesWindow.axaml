@@ -1,18 +1,15 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="MRAudioKit.UI.VoiceLinesWindow"
-        Title="Voice lines" Width="980" Height="640"
-        MinWidth="760" MinHeight="460"
+        Title="Voice lines" Width="1240" Height="760"
+        MinWidth="960" MinHeight="520"
         WindowStartupLocation="CenterOwner"
         Background="{StaticResource Bg}">
 
-  <!-- New voice lines, kept apart from the main window on purpose: this holds only what
-       is new about a line: which trigger, which condition, what it says, who hears it.
-       Its audio is staged, previewed and built in the main window like any other sound,
-       on the line's slot under "New lines", so nothing here repeats what is there.
-
-       Layout A+D: triggers down the side with a count of your lines on each, your lines
-       as a table, and the composer for the selected one under the table. -->
+  <!-- Three columns, read left to right: the moments a hero speaks at, everything said at the
+       picked one (the game's lines and yours together, grouped by when each group plays), and
+       the picked line. A line is heard and given its audio here; staging it here is the same
+       as staging it in the main window. -->
 
   <Window.Styles>
     <!-- Styles do not cross a window boundary, so the main window's rule is restated. -->
@@ -24,57 +21,88 @@
       <Setter Property="Padding" Value="10,4"/>
       <Setter Property="Foreground" Value="{StaticResource Fg}"/>
     </Style>
-    <Style Selector="ListBox#Triggers ListBoxItem">
+    <Style Selector="Button.key">
+      <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <!-- A row's play button: only the triangle, until the pointer is on it. -->
+    <Style Selector="Button.play">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Padding" Value="8,3"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style Selector="ListBox#Triggers ListBoxItem">
+      <Setter Property="Padding" Value="12,4"/>
       <Setter Property="CornerRadius" Value="0"/>
     </Style>
     <Style Selector="ListBox#Lines ListBoxItem">
-      <Setter Property="Padding" Value="8,4"/>
+      <Setter Property="Padding" Value="8,3"/>
+      <Setter Property="MinHeight" Value="32"/>
       <Setter Property="CornerRadius" Value="0"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+    </Style>
+    <Style Selector="ListBox#Lines ListBoxItem.group">
+      <Setter Property="Padding" Value="12,10,8,3"/>
+    </Style>
+    <!-- Where a dragged file would land. -->
+    <Style Selector="ListBox#Lines ListBoxItem.drop">
+      <Setter Property="BorderBrush" Value="{StaticResource TagGreen}"/>
+    </Style>
+    <!-- One selection colour for the window, the one App.axaml names, focused or not. -->
+    <Style Selector="ListBoxItem:selected /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource Selected}"/>
+    </Style>
+    <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource Selected}"/>
     </Style>
   </Window.Styles>
 
   <Grid RowDefinitions="Auto,*,Auto">
 
-    <Border Grid.Row="0" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1"
-            Padding="10,8">
+    <Border Grid.Row="0" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="12,8">
       <Grid ColumnDefinitions="Auto,Auto,*,Auto">
-        <TextBlock Grid.Column="0" Text="Voice lines" FontWeight="Bold" FontSize="14"
-                   VerticalAlignment="Center" Margin="0,0,12,0" Foreground="{StaticResource Fg}"/>
-        <ComboBox Grid.Column="1" x:Name="SetFilter" Width="300"/>
+        <ComboBox Grid.Column="0" x:Name="SetFilter" Width="280" MaxDropDownHeight="560"/>
         <!-- A hero with several forms keeps one voice item per form; the game reads the one for
              the form in play, so a line belongs to one of them. Shown only for such a set. -->
-        <ComboBox Grid.Column="2" x:Name="ItemFilter" Width="260" Margin="8,0,0,0"
-                  HorizontalAlignment="Left" IsVisible="False"
-                  ToolTip.Tip="This hero keeps one voice item per form. A new line goes into the form picked here."/>
-        <Button Grid.Column="3" x:Name="BtnNewLine" Content="+ New line" Classes="tool"/>
+        <ComboBox Grid.Column="1" x:Name="ItemFilter" Width="150" Margin="8,0,0,0" IsVisible="False"
+                  ToolTip.Tip="This hero keeps separate voice lines per form. The list shows the form picked here, and a new line goes into it."/>
+        <TextBox Grid.Column="3" x:Name="Search" Width="348" PlaceholderText="Search moments and lines…"/>
       </Grid>
     </Border>
 
-    <Grid Grid.Row="1" ColumnDefinitions="230,*">
+    <Grid Grid.Row="1" ColumnDefinitions="250,*,372">
       <Border Grid.Column="0" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0"
               Background="{StaticResource Bg2}">
         <ListBox x:Name="Triggers" Background="Transparent"/>
       </Border>
 
-      <Grid Grid.Column="1" RowDefinitions="Auto,*,Auto">
-        <!-- the table's header: the same widths as each row's columns -->
-        <Grid Grid.Row="0" x:Name="LinesHeader" Margin="8,6,8,2" ColumnDefinitions="140,220,*,90">
-          <TextBlock Grid.Column="0" Text="Voice set" Foreground="{StaticResource Muted}"/>
-          <TextBlock Grid.Column="1" Text="Trigger" Foreground="{StaticResource Muted}"/>
-          <TextBlock Grid.Column="2" Text="Subtitle" Foreground="{StaticResource Muted}"/>
-          <TextBlock Grid.Column="3" Text="Audio" Foreground="{StaticResource Muted}"/>
+      <Grid Grid.Column="1" RowDefinitions="Auto,*">
+        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="13,12,12,8">
+          <StackPanel Spacing="3">
+            <TextBlock x:Name="MomentName" FontSize="17" FontWeight="SemiBold" Foreground="{StaticResource Fg}"/>
+            <TextBlock x:Name="MomentNote" Foreground="{StaticResource Muted}" FontSize="13" TextWrapping="Wrap"/>
+          </StackPanel>
+          <Button Grid.Column="1" x:Name="BtnNewLine" Content="+ New line" Classes="tool key"
+                  VerticalAlignment="Top" Margin="12,0,0,0"/>
         </Grid>
-        <ListBox Grid.Row="1" x:Name="Lines" Background="Transparent"/>
-        <Border Grid.Row="2" x:Name="Composer" BorderBrush="{StaticResource Line}"
-                BorderThickness="0,1,0,0" Background="{StaticResource Bg2}" Padding="12,10">
-          <!-- Built in code: which fields a line has depends on its trigger. -->
-          <StackPanel x:Name="ComposerBody" Spacing="6"/>
-        </Border>
+        <ListBox Grid.Row="1" x:Name="Lines" Background="Transparent"
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
       </Grid>
+
+      <Border Grid.Column="2" x:Name="Composer" BorderBrush="{StaticResource Line}"
+              BorderThickness="1,0,0,0" Background="{StaticResource Bg2}">
+        <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+          <!-- Built in code: which fields a line has depends on whose it is and on its moment. -->
+          <StackPanel x:Name="ComposerBody" Spacing="10" Margin="16,12"/>
+        </ScrollViewer>
+      </Border>
     </Grid>
 
-    <Border Grid.Row="2" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="10,4">
+    <Border Grid.Row="2" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="12,4">
       <TextBlock x:Name="Status" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
     </Border>
   </Grid>

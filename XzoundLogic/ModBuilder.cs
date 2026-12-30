@@ -40,17 +40,24 @@ public static class ModBuilder
     /// A staged replacement wins, because staging a file over a muted sound is plainly
     /// a change of mind.
     /// </param>
+    /// <param name="language">
+    /// Build for this language rather than the open one: a streamed file goes into its folder and
+    /// no other, and the log is added to the one the open language's build wrote.
+    /// </param>
     public static Result Build(GameSession session, SkinEntry skin,
                                IReadOnlyList<PendingWem> pending, string outRoot,
                                ISet<string> bankPaths, bool prefetchMode = false,
                                IReadOnlySet<uint> muted = null,
-                               BankBase baseBanks = null)
+                               BankBase baseBanks = null, string language = null)
     {
         var log = new StringBuilder();
+        CUE4Parse.FileProvider.Objects.GameFile LooseCopy(uint id) => language is not null ? session.LooseMedia(id, language)
+            : session.LooseMedia(id, session.Language) ?? session.LooseMedia(id);
         var outputs = new List<string>();
         var payload = new Dictionary<uint, byte[]>();
         foreach (var p in pending)
-            payload[p.MediaId] = p.Payload ?? File.ReadAllBytes(p.FullPath);
+            // A wem an older XzoundWave wrote, staged again, ships repaired -- loose ones too.
+            payload[p.MediaId] = Xzound.XzoundCore.Repair(p.Payload ?? File.ReadAllBytes(p.FullPath));
 
         var banksWritten = 0;
         var trimmed = 0;
@@ -176,7 +183,7 @@ public static class ModBuilder
         {
             // The active language's copy first: the overload alone falls through every language,
             // and an English line written over the Japanese file leaves the English one as it was.
-            var src = session.LooseMedia(id, session.Language) ?? session.LooseMedia(id);
+            var src = LooseCopy(id);
             if (placed.Contains(id) && !prefetchMode) continue;   // fully in the bank now
             if (src is null && placed.Contains(id)) continue;
 
@@ -208,7 +215,7 @@ public static class ModBuilder
         if (muted is not null)
             foreach (var id in muted.Where(id => !payload.ContainsKey(id) && !placed.Contains(id)).OrderBy(x => x))
             {
-                var src = session.LooseMedia(id, session.Language) ?? session.LooseMedia(id);
+                var src = LooseCopy(id);
                 if (src is null) continue;
                 byte[] quiet = null;
                 try { quiet = SilentBankBuilder.Like(src.Read()); } catch { }
@@ -229,6 +236,7 @@ public static class ModBuilder
         var header = new StringBuilder();
         // The skin is only a label here. A build driven purely by staged files does not
         // need one: the media ids say which .bnk each sound belongs to.
+        if (language is not null) header.AppendLine().AppendLine($"==== {language} ====");
         header.AppendLine($"{skin?.Label ?? "staged files"}   ({pending.Count} custom file(s)" +
                           (silenced > 0 ? $", {silenced} muted" : "") + ")");
         header.AppendLine();
@@ -256,7 +264,10 @@ public static class ModBuilder
         }
         header.Append(log);
 
-        File.WriteAllText(Path.Combine(outRoot, "build-log.txt"), header.ToString(), new UTF8Encoding(true));
+        var logPath = Path.Combine(outRoot, "build-log.txt");
+        Directory.CreateDirectory(outRoot);
+        if (language is not null && File.Exists(logPath)) File.AppendAllText(logPath, header.ToString());
+        else File.WriteAllText(logPath, header.ToString(), new UTF8Encoding(true));
         return new Result(banksWritten, loose, trimmed, header.ToString(), outputs, silenced,
                           retimed.Count);
     }

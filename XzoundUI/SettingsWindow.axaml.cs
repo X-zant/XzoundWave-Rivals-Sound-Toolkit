@@ -506,7 +506,7 @@ public partial class SettingsWindow : Window
             AcceptsReturn = true,
             TextWrapping = TextWrapping.NoWrap,
             FontFamily = FontFamily.Parse("Consolas, Menlo, monospace"),
-            Height = 260,
+            Height = 380,
             Margin = new Thickness(0, 4, 0, 8),
         };
         // A TextBox scrolls through the ScrollViewer in its own template, which is told

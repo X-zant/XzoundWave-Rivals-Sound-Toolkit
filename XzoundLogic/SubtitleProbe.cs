@@ -125,7 +125,7 @@ public static class SubtitleProbe
         try
         {
             var pkg = assetPath[..^".uasset".Length];
-            var dt = session.Provider.LoadPackageObject<UDataTable>(pkg + "." + Path.GetFileName(pkg));
+            var dt = session.LoadObject<UDataTable>(pkg + "." + Path.GetFileName(pkg));
             if (dt is null) return set;
             foreach (var (_, row) in dt.RowMap)
             {

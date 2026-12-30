@@ -487,7 +487,7 @@ public partial class MainWindow
     /// </summary>
     private BankBase TestModBase() =>
         !Mods.Any ? BankBase.None
-        : new BankBase(Mods.All.Select(e => new KeyValuePair<string, byte[]>(e.Stem, e.Bank.Bytes)));
+        : BankBase.Of(Mods);
 
     /// <summary>The .bnk files this build covers: what the tree picked, or the skin's own.</summary>
     private List<string> TestScope()

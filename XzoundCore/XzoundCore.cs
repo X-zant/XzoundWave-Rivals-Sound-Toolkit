@@ -31,16 +31,27 @@ namespace Xzound;
 ///   ext+0x0e  uint32  data size after the seek table
 ///   ext+0x16  uint32  dwSeekTableSize         = the setup packet's offset
 ///   ext+0x1a  uint32  dwVorbisDataOffset      first audio packet
+///   ext+0x14  uint16  uLoopEndExtra           = uLastGranuleExtra
 ///   ext+0x1e  uint16  uMaxPacketSize          largest audio packet -- REQUIRED
+///   ext+0x20  uint16  uLastGranuleExtra       frames the packets decode past the clip
+///   ext+0x22  uint32  dwDecodeAllocSize       decoder memory, 32-bit
+///   ext+0x26  uint32  dwDecodeX64AllocSize    decoder memory, 64-bit
+///   ext+0x2a  uint32  uHashCodebook           FNV-1 of the setup packet -- REQUIRED
 ///   ext+0x2e  uint8   blocksize_0 exponent
 ///   ext+0x2f  uint8   blocksize_1 exponent
 ///
 /// uMaxPacketSize sizes the runtime's packet buffer. Leaving it zero makes every
 /// sound silent in game while still decoding perfectly in vgmstream, which is why it
 /// went unnoticed for so long: no offline tool reads it. It matched the largest audio
-/// packet on all 4000 surveyed files, and a test bank with only this field set (and
-/// the loop, granule, alloc and codebook-hash fields all left zero) played correctly
-/// in game — so the rest are written as zero rather than guessed.
+/// packet on all 4000 surveyed files.
+///
+/// uHashCodebook was left zero until v1.1.3, and one test sound played fine that way.
+/// A whole mod did not: it names the setup packet, so every file we wrote carried the
+/// same name for different setups (mono and stereo, each rate), and a user's mod mixing
+/// them distorted in game and then crashed, while every file decoded cleanly offline.
+/// The game's own files all carry the FNV-1 of their setup packet (both of its setups,
+/// 8000 files surveyed), so we write the same. <see cref="Repair"/> fixes files the
+/// older builds wrote.
 /// </summary>
 public static class XzoundCore
 {
@@ -171,20 +182,168 @@ public static class XzoundCore
 
         ext[0x2e] = bs0;
         ext[0x2f] = bs1;
+        Derive(ext, dataBytes, wav.Channels);
 
-        // Deliberately left zero. Shipped files also carry uLoopEndExtra (0x14),
-        // uLastGranuleExtra (0x20), uDecodeAllocSize / uDecodeX64AllocSize (0x22,
-        // 0x26) and uHashCodebook (0x2a). A test bank that zeroed all of them and
-        // set only uMaxPacketSize played correctly in game, so the runtime either
-        // recomputes them or does not consult them. Writing a guessed value would
-        // be worse than writing none: a wrong granule count truncates audio.
+        return Riff(wav.Channels, wav.SampleRate,
+                    AvgBytes(dataBytes.Length, wav.SampleRate, BinaryPrimitives.ReadUInt32LittleEndian(ext.AsSpan(0x06))), ext, dataBytes);
+    }
 
-        return Riff(wav, ext, dataBytes);
+    // ---- the fields older builds left zero ---------------------------------
+
+    /// <summary>
+    /// dwDecodeAllocSize / dwDecodeX64AllocSize. Every Vorbis file the game ships carries
+    /// 16080 / 16560 (8000 surveyed, both of its setups). Ours name other codebooks from the
+    /// same table, with up to 1.28x the game's used entries (the mono setup), so the game's
+    /// figure alone could be short; twice it covers that with room, and over-reserving
+    /// costs a few KB.
+    /// </summary>
+    private const uint DecodeAllocSize = 16080 * 2, DecodeX64AllocSize = 16560 * 2;
+
+    /// <summary>
+    /// Fill in the fields derived from the file's own data, each the way the game's files
+    /// carry it (measured on 3000 of them, every one equal):
+    ///   uHashCodebook      FNV-1 of the setup packet's payload
+    ///   uLastGranuleExtra  frames the audio packets decode to, minus dwTotalPCMFrames
+    ///   uLoopEndExtra      the same (a clip loops whole)
+    /// The setup offset, first audio offset, frame count and block sizes must already be in
+    /// <paramref name="ext"/>.
+    /// </summary>
+    private static void Derive(byte[] ext, byte[] data, int channels)
+    {
+        var setupOffset = (int)BinaryPrimitives.ReadUInt32LittleEndian(ext.AsSpan(0x16));
+        var setupLength = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(setupOffset));
+        var payload = data.AsSpan(setupOffset + 2, setupLength);
+        var setup = SetupPacket.ParseWwise(payload.ToArray(), channels);
+
+        // A stored packet starts with its mode number (Wwise drops the type bit), and a
+        // packet decodes to a quarter of its block plus a quarter of the one before.
+        var flags = setup.ModeBlockFlags;
+        var modeBits = setup.ModeNumberBits;
+        int bs0 = 1 << ext[0x2e], bs1 = 1 << ext[0x2f];
+        long decoded = 0;
+        var prev = 0;
+        for (var p = (int)BinaryPrimitives.ReadUInt32LittleEndian(ext.AsSpan(0x1a)); p + 2 <= data.Length;)
+        {
+            var length = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(p));
+            if (length > 0)
+            {
+                var mode = new Vorbis.BitReader(data[(p + 2)..(p + 2 + length)]).ReadInt(modeBits);
+                var size = flags[mode] ? bs1 : bs0;
+                if (prev != 0) decoded += (prev + size) / 4;
+                prev = size;
+            }
+            p += 2 + length;
+        }
+        // The managed encoder ends its stream up to a long block (1024 frames) short of the
+        // input, so the input's length overstates what the packets hold. No file the game ships
+        // does that -- its packets always cover dwTotalPCMFrames -- and a decoder told to expect
+        // frames that are not there runs past the clip. The frame count is what the packets hold.
+        var frames = BinaryPrimitives.ReadUInt32LittleEndian(ext.AsSpan(0x06));
+        if (decoded < frames)
+        {
+            frames = (uint)decoded;
+            BinaryPrimitives.WriteUInt32LittleEndian(ext.AsSpan(0x06), frames);
+        }
+        var extra = (ushort)Math.Min(decoded - frames, ushort.MaxValue);
+
+        BinaryPrimitives.WriteUInt16LittleEndian(ext.AsSpan(0x14), extra);
+        BinaryPrimitives.WriteUInt16LittleEndian(ext.AsSpan(0x20), extra);
+        BinaryPrimitives.WriteUInt32LittleEndian(ext.AsSpan(0x22), DecodeAllocSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(ext.AsSpan(0x26), DecodeX64AllocSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(ext.AsSpan(0x2a), Fnv1(payload));
+    }
+
+    /// <summary>32-bit FNV-1 (multiply, then xor): the game's uHashCodebook of a setup packet.</summary>
+    private static uint Fnv1(ReadOnlySpan<byte> bytes)
+    {
+        var h = 2166136261u;
+        foreach (var b in bytes) h = (h * 16777619u) ^ b;
+        return h;
+    }
+
+    /// <summary>
+    /// Shipped files carry a real average data rate here (num42: 4099), so mirror the
+    /// convention rather than leaving it zero. Computed in 64 bits: before v1.1.3 it
+    /// overflowed on any file past ~44 KB and wrote nonsense (4,294,965,249 B/s on one).
+    /// </summary>
+    private static uint AvgBytes(int dataLength, int rate, uint frames) =>
+        (uint)((long)dataLength * rate / Math.Max(1u, frames));
+
+    /// <summary>
+    /// A wem an older XzoundWave wrote, with its header fields derived from its data; any
+    /// other file comes back as it was. Older builds are recognised by what no file the game
+    /// ships carries: uHashCodebook = 0 (before v1.1.3), or a frame count its packets do not
+    /// reach (every build up to v1.1.3). The file must be one our container writer gives back
+    /// byte for byte before it is written again. The audio is untouched: same packets, same
+    /// size; only the header block and the data rate change.
+    /// </summary>
+    public static byte[] Repair(byte[] wem)
+    {
+        if (wem is null || !ReadContainer(wem, out var channels, out var rate, out var avg, out var ext, out var data))
+            return wem;
+        if (!Riff(channels, rate, avg, ext, data).AsSpan().SequenceEqual(wem)) return wem;
+
+        var fixedExt = (byte[])ext.Clone();
+        try { Derive(fixedExt, data, channels); }
+        catch { return wem; }      // a setup or packet chain we cannot walk is left alone
+        var frames = BinaryPrimitives.ReadUInt32LittleEndian(fixedExt.AsSpan(0x06));
+        var unhashed = BinaryPrimitives.ReadUInt32LittleEndian(ext.AsSpan(0x2a)) == 0;
+        var overstated = frames < BinaryPrimitives.ReadUInt32LittleEndian(ext.AsSpan(0x06));
+        if (!unhashed && !overstated) return wem;
+        return Riff(channels, rate, AvgBytes(data.Length, rate, frames), fixedExt, data);
+    }
+
+    /// <summary>
+    /// Null when the wem's codebook hash and granule fields are what its own data derives
+    /// to (as on every file the game ships), else what differs. For checks, not for builds.
+    /// </summary>
+    public static string HeaderProblem(byte[] wem)
+    {
+        if (!ReadContainer(wem, out var channels, out _, out _, out var ext, out var data))
+            return "not a Wwise Vorbis wem laid out fmt / hash / data";
+        var derived = (byte[])ext.Clone();
+        try { Derive(derived, data, channels); }
+        catch (Exception ex) { return "its setup or packets cannot be walked: " + ex.Message; }
+        var problems = new List<string>();
+        void Field(string name, int at, int size)
+        {
+            var was = size == 2 ? BinaryPrimitives.ReadUInt16LittleEndian(ext.AsSpan(at)) : BinaryPrimitives.ReadUInt32LittleEndian(ext.AsSpan(at));
+            var want = size == 2 ? BinaryPrimitives.ReadUInt16LittleEndian(derived.AsSpan(at)) : BinaryPrimitives.ReadUInt32LittleEndian(derived.AsSpan(at));
+            if (was != want) problems.Add($"{name} {was:X} where its data says {want:X}");
+        }
+        Field("uHashCodebook", 0x2a, 4);
+        Field("dwTotalPCMFrames", 0x06, 4);
+        Field("uLastGranuleExtra", 0x20, 2);
+        // uLoopEndExtra is not compared: a clip with loop points of its own (1 in 3000 of the
+        // game's) carries a different one, and ours never loop inside the clip.
+        return problems.Count == 0 ? null : string.Join("; ", problems);
+    }
+
+    /// <summary>The parts of a wem laid out the way <see cref="Riff"/> writes one: fmt (66), hash, data.</summary>
+    private static bool ReadContainer(byte[] wem, out int channels, out int rate, out uint avg, out byte[] ext, out byte[] data)
+    {
+        channels = rate = 0; avg = 0; ext = data = null;
+        if (wem.Length < 12 + 74 + 24 + 8 || Encoding.ASCII.GetString(wem, 0, 4) != "RIFF" ||
+            Encoding.ASCII.GetString(wem, 8, 4) != "WAVE" || Encoding.ASCII.GetString(wem, 12, 4) != "fmt " ||
+            BinaryPrimitives.ReadUInt32LittleEndian(wem.AsSpan(16)) != 66 ||
+            BinaryPrimitives.ReadUInt16LittleEndian(wem.AsSpan(20)) != 0xFFFF ||
+            Encoding.ASCII.GetString(wem, 86, 4) != "hash" || BinaryPrimitives.ReadUInt32LittleEndian(wem.AsSpan(90)) != 16 ||
+            Encoding.ASCII.GetString(wem, 110, 4) != "data")
+            return false;
+        var length = BinaryPrimitives.ReadUInt32LittleEndian(wem.AsSpan(114));
+        if (118 + (long)length != wem.Length) return false;
+        channels = BinaryPrimitives.ReadUInt16LittleEndian(wem.AsSpan(22));
+        if (channels is not (1 or 2)) return false;
+        rate = (int)BinaryPrimitives.ReadUInt32LittleEndian(wem.AsSpan(24));
+        avg = BinaryPrimitives.ReadUInt32LittleEndian(wem.AsSpan(28));
+        ext = wem[38..86];
+        data = wem[118..];
+        return true;
     }
 
     // ---- container ---------------------------------------------------------
 
-    private static byte[] Riff(WwiseWem.WavData wav, byte[] ext, byte[] data)
+    private static byte[] Riff(int channels, int rate, uint avgBytes, byte[] ext, byte[] data)
     {
         using var ms = new MemoryStream();
         using var bw = new BinaryWriter(ms, Encoding.ASCII, true);
@@ -199,12 +358,9 @@ public static class XzoundCore
         Tag("fmt ");
         bw.Write(66u);
         bw.Write((ushort)0xFFFF);              // Wwise Vorbis
-        bw.Write((ushort)wav.Channels);
-        bw.Write((uint)wav.SampleRate);
-        // Shipped files carry a real value here (num42: 4099), so mirror the
-        // convention rather than leaving it zero.
-        bw.Write((uint)(data.Length * wav.SampleRate /
-                        Math.Max(1, wav.Pcm.Length / 2 / wav.Channels)));
+        bw.Write((ushort)channels);
+        bw.Write((uint)rate);
+        bw.Write(avgBytes);                    // see AvgBytes
         bw.Write((ushort)0);                   // block align: unused
         bw.Write((ushort)0);                   // bits: unused, 0 in every specimen
         bw.Write((ushort)48);                  // cbSize

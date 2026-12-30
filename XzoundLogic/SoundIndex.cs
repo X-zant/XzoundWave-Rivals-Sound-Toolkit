@@ -220,6 +220,9 @@ public sealed class SoundRow
     /// <summary>Set by hand, so a bulk change leaves it alone.</summary>
     public bool VolumeByHand { get; set; }
 
+    /// <summary>The level an opened mod's bank already carries for this sound, set by this app.</summary>
+    public double? ModVolume { get; set; }
+
     /// <summary>The level actually used, given the project's bulk setting.</summary>
     public double EffectiveVolume(double bulk) => Volume ?? bulk;
 
@@ -619,7 +622,7 @@ public static class SoundIndex
             try
             {
                 var pkg = hit[..^".uasset".Length];
-                var dt = session.Provider.LoadPackageObject<UDataTable>(
+                var dt = session.LoadObject<UDataTable>(
                     pkg + "." + Path.GetFileName(pkg));
                 foreach (var (_, row) in dt.RowMap)
                 {

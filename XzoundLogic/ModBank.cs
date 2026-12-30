@@ -1,12 +1,16 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using CUE4Parse.Encryption.Aes;
 using CUE4Parse.FileProvider;
 using CUE4Parse.UE4.Objects.Core.Misc;
 using CUE4Parse.UE4.Versions;
 using CUE4Parse.UE4.VirtualFileSystem;
+using CUE4Parse.UE4.Wwise.Objects.HIRC;
+using CUE4Parse.UE4.Wwise.Objects.HIRC.Containers;
+using Xzound;
 
 namespace MRAudioKit;
 
@@ -76,7 +80,23 @@ public static class ModBank
     /// audio there rather than in a bank, and anything that rewrites the mod as a whole
     /// would otherwise drop that half of it.
     /// </param>
-    public static Opened Open(string path, Settings settings, bool withMedia = false)
+    public static Opened Open(string path, Settings settings, bool withMedia = false) =>
+        Repaired(OpenAsShipped(path, settings, withMedia));
+
+    /// <summary>
+    /// The mod with the audio an older XzoundWave wrote brought up to date
+    /// (<see cref="XzoundCore.Repair"/>): those builds left the codebook hash zero, and a mod
+    /// mixing setups under that one name distorts in game and then crashes it. Everything
+    /// that reads a mod -- the window, Update mod, merges -- then works on, and writes, the
+    /// repaired files. Anything else comes back exactly as it was.
+    /// </summary>
+    private static Opened Repaired(Opened o) => o with
+    {
+        Banks = o.Banks.Select(b => BnkBuilder.RepairMedia(b.Bytes) is var r && !ReferenceEquals(r, b.Bytes) ? b with { Bytes = r } : b).ToList(),
+        Media = o.Media.Select(m => XzoundCore.Repair(m.Bytes) is var r && !ReferenceEquals(r, m.Bytes) ? m with { Bytes = r } : m).ToList(),
+    };
+
+    private static Opened OpenAsShipped(string path, Settings settings, bool withMedia)
     {
         if (IsBank(path))
             return new Opened([new Bank(Path.GetFileName(path), path, File.ReadAllBytes(path))], []);
@@ -344,6 +364,13 @@ public static class ModBank
         var stem = Path.GetFileNameWithoutExtension(bank.Name);
         var ids = BnkBuilder.ReadDidx(didx.Body).Select(x => x.Id).ToHashSet();
         var vanilla = VanillaMedia(session, bank.Name, ids);
+        var own = new Lazy<Func<uint, SoundRow>>(() => OwnNames(session, bank.Bytes, stem));
+        // Levels are kept by Sound; the list is by medium.
+        var levels = LayerManifest.LevelsIn(bank.Bytes);
+        var levelOf = new Dictionary<uint, double>();
+        if (levels.Count > 0)
+            foreach (var (sound, media) in ModUpdate.ReadStructure(bank.Bytes).SoundSource)
+                if (levels.TryGetValue(sound, out var gain)) levelOf[media] = gain;
 
         foreach (var e in BnkBuilder.ReadDidx(didx.Body))
         {
@@ -368,7 +395,8 @@ public static class ModBank
 
             // The vanilla bank of the same name is the best source of names: a mod
             // keeps the media ids, so whatever the game calls this sound still applies.
-            var known = Vanilla(session, stem, e.Id);
+            // A medium the game does not ship has no shipped row, so the mod's own bank names it.
+            var known = Vanilla(session, stem, e.Id) ?? (tag is "NEW" or null ? own.Value(e.Id) : null);
 
             result.Rows.Add(new SoundRow
             {
@@ -388,6 +416,9 @@ public static class ModBank
                 Subtitle = known?.Subtitle ?? "",
                 Origin = isStub ? streamed.Path : bank.Name,
                 ModTag = tag,
+                ModVolume = levelOf.TryGetValue(e.Id, out var level) ? level : null,
+                Volume = levelOf.TryGetValue(e.Id, out level) ? level : null,
+                VolumeByHand = levelOf.ContainsKey(e.Id),
             });
             result.Raw[e.Id] = wem;
             // The FILE NAME, which is what SoundIndex stores and what every reader
@@ -460,7 +491,11 @@ public static class ModBank
     /// bytes to compare against.</summary>
     public sealed record Comparison(Dictionary<uint, byte[]> Changed,
                                     Dictionary<uint, byte[]> Shipped,
-                                    SkinSounds Rows, string BankName, string ShippedPath);
+                                    SkinSounds Rows, string BankName, string ShippedPath)
+    {
+        /// <summary>The levels the bank carries (<see cref="SoundLevels"/>), by Sound.</summary>
+        public Dictionary<uint, double> Levels { get; init; } = [];
+    }
 
     /// <summary>
     /// Isolate the entries a bank actually replaced. Everything the mod left alone is
@@ -479,13 +514,59 @@ public static class ModBank
             if (r.ModTag is not ("MODDED" or "NEW")) continue;
             if (rows.Raw.TryGetValue(r.MediaId, out var bytes)) changed[r.MediaId] = bytes;
         }
-        return new Comparison(changed, shipped, rows, bank.Name, shippedPath);
+        return new Comparison(changed, shipped, rows, bank.Name, shippedPath) { Levels = LayerManifest.LevelsIn(bank.Bytes) };
     }
 
     private static string Kind(string stem) =>
         stem.Contains("_vo_", StringComparison.OrdinalIgnoreCase) ? "VO"
         : stem.Contains("_sfx_", StringComparison.OrdinalIgnoreCase) ? "SFX"
         : stem.Contains("_display", StringComparison.OrdinalIgnoreCase) ? "DISPLAY" : "";
+
+    /// <summary>
+    /// Names for the media a mod's bank adds, which no shipped row can name: a sound added to an
+    /// event, a new voice line. Reopened, they read as a number with no event. The manifest this
+    /// app writes into the bank says which event each was built for; for a bank without one, the
+    /// events in the bank that play the medium say it, a named one first. What the game applies
+    /// is read off the bank's own Sound, the copy the layer made. Null for a medium nothing names.
+    /// </summary>
+    private static Func<uint, SoundRow> OwnNames(GameSession session, byte[] bytes, string stem)
+    {
+        HircBank hirc;
+        try { hirc = HircBank.Parse(stem, bytes); }
+        catch (Exception) { return _ => null; }      // unnamed, as before, rather than no rows at all
+
+        var named = new Dictionary<uint, (uint Event, string Name)>();
+        var manifest = LayerManifest.Read(hirc);
+        foreach (var l in LayerManifest.Entries(manifest))
+            named.TryAdd(l.MediaId, (l.EventId, l.EventName ?? session?.EventName(l.EventId)));
+        if (manifest["lines"] is JsonArray lines)
+            foreach (var n in lines)
+                if (n is JsonObject o && o["voiceId"] is JsonValue v && v.TryGetValue(out int voiceId) &&
+                    o["eventId"] is JsonValue ev && ev.TryGetValue(out uint eventId) &&
+                    o["mediaId"] is JsonValue m && m.TryGetValue(out uint mediaId))
+                    named.TryAdd(mediaId, (eventId, VoiceLine.EventNameOf(voiceId)));
+
+        return id =>
+        {
+            uint ev;
+            string name;
+            if (named.TryGetValue(id, out var said)) (ev, name) = said;
+            else
+            {
+                var players = EventLayer.PlayersOf(hirc, id);
+                if (players.Count == 0) return null;
+                ev = players.OrderBy(p => session?.EventName(p) is null).ThenBy(p => p).First();
+                name = session?.EventName(ev);
+            }
+            var sound = hirc.Objects.FirstOrDefault(o => o.Node is HierarchySoundSfxVoice s && s.Source.SourceId == id)?.Node;
+            return new SoundRow
+            {
+                EventHash = ev,
+                EventName = name,
+                Applied = sound is null ? null : WwiseProps.Read(sound, hirc.Nodes, hirc.Version),
+            };
+        };
+    }
 
     /// <summary>
     /// The shipped row for this media id. A bank is named after the skin it belongs

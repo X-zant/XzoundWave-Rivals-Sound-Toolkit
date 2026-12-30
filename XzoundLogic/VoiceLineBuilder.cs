@@ -219,7 +219,7 @@ public static class VoiceLineBuilder
             object previous = null;
             // The sounds added beside the bank's events (LayerManifest), carried through untouched:
             // the layer step that wrote them runs before this one and is the only one that edits them.
-            object layers = null;
+            object layers = null, levels = null;
             if (bank.Sections.FirstOrDefault(s => s.Tag == ManifestTag) is { } old)
             {
                 var text = Encoding.UTF8.GetString(old.Body).TrimEnd(' ', '\0');
@@ -246,6 +246,7 @@ public static class VoiceLineBuilder
                             }
                         if (root.TryGetProperty("previous", out var carried)) previous = carried.Clone();
                         if (root.TryGetProperty("layers", out var added)) layers = added.Clone();
+                        if (root.TryGetProperty("levels", out var set_)) levels = set_.Clone();
                     }
                     else
                     {
@@ -273,6 +274,7 @@ public static class VoiceLineBuilder
                 builtOn = new { bank = Path.GetFileNameWithoutExtension(bp), path = bp, sha256 = Convert.ToHexString(SHA256.HashData(game)).ToLowerInvariant() },
                 lines = manifestLines,
                 layers,
+                levels,
                 previous,
             }, new JsonSerializerOptions { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
             var body = new byte[(manifest.Length + 3) & ~3];
@@ -426,7 +428,7 @@ public static class VoiceLineBuilder
             try
             {
                 var pkg = path[..^".uasset".Length];
-                var dt = session.Provider.LoadPackageObject<UDataTable>(pkg + "." + Path.GetFileName(pkg));
+                var dt = session.LoadObject<UDataTable>(pkg + "." + Path.GetFileName(pkg));
                 foreach (var (_, row) in dt.RowMap) ids.Add(row.GetOrDefault<int>("VoiceID"));
             }
             catch { /* not a voice table */ }
@@ -442,7 +444,7 @@ public static class VoiceLineBuilder
     public static int AllocateVoiceId(GameSession session, VoiceSet set, IEnumerable<int> alsoTaken, HashSet<int> gameIds = null)
     {
         gameIds ??= AllVoiceIds(session);
-        var dt = session.Provider.LoadPackageObject<UDataTable>(set.TablePackage[1..].Replace("Game/", "Marvel/Content/") + "." + Path.GetFileName(set.TablePackage));
+        var dt = session.LoadObject<UDataTable>(set.TablePackage + "." + Path.GetFileName(set.TablePackage));
         var digit = dt.RowMap.Select(r => r.Value.GetOrDefault<int>("VoiceID") / 1000 % 10)
                       .GroupBy(d => d).OrderByDescending(g => g.Count()).First().Key;
         var taken = new HashSet<int>(alsoTaken);

@@ -262,6 +262,10 @@ public partial class MainWindow
                 ? opened.Banks
                 : await ModPickBanksAsync(opened.Banks, name);
             if (banks is null || banks.Count == 0) return false;
+            // A voice bank picked in one language brings the mod's other languages of it along: they
+            // are one mod, and a build for those languages starts from them.
+            banks = [.. banks, .. opened.Banks.Where(b => !banks.Contains(b) && b.MountedAt is not null &&
+                                                          banks.Any(p => p.MountedAt is not null && p.Name.Equals(b.Name, StringComparison.OrdinalIgnoreCase)))];
         }
 
         var loose = await ModTakeLooseAsync(opened.Media, name);
@@ -526,7 +530,7 @@ public partial class MainWindow
             // A record's own ToString would print the byte array, so the row says what
             // the file is called and nothing else.
             ItemTemplate = new FuncDataTemplate<ModBank.Bank>(
-                (bank, _) => new TextBlock { Text = bank.Name }, true),
+                (bank, _) => new TextBlock { Text = bank.Name + (GameSession.LanguageOf(bank?.MountedAt) is { } l ? $"  ({VoiceLanguages.Name(l)})" : "") }, true),
             SelectedIndex = 0,
         };
 

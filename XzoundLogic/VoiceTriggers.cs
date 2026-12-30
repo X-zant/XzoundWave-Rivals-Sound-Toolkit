@@ -47,10 +47,10 @@ public static class VoiceTriggers
     [
         // ---- kills -------------------------------------------------------------------------
         new("KillVoices", "Kills", "Kills a specific hero",
-            "When this hero gets a kill, after multi-kill, ult, sniper, terrain, assist and revenge lines. Entries are keyed by the victim; the \"anyone\" entry plays when no victim matches.",
+            "When this hero gets a kill. The group for that enemy plays, or \"Anyone else\" when they have none. Ult, multi-kill, sniper, environmental and revenge kills play their own lines first.",
             Shape.Keyed, "KillVoices", ["HeroID", "SculptID"], NewEntry: true, HeroKey: true),
         new("KillVoicesOfNormalAbility", "Kills", "Kills with an ability",
-            "When this hero's kill came from the entry's ability.",
+            "When this hero kills with the ability a group names.",
             Shape.List, Keys: ["BelongingAbilityID"], NewEntry: true, Voices: "KillVoices[0].Voices"),
         new("KillVoiceOfUltimateAbility", "Kills", "Ult kill",
             "A kill with the ult (or while it is active). One line is picked at random, whoever the victim.",
@@ -66,10 +66,10 @@ public static class VoiceTriggers
         new("TerrainKillConfig", "Kills", "Environmental kill", "A kill by knocking the enemy off the map.", Shape.Keyed, "KillVoices"),
         new("RevengeVoiceConfig", "Kills", "Revenge kill", "Kills the enemy who last killed this hero.", Shape.Keyed, "KillVoices"),
         new("SawAllyKillVoices", "Kills", "A teammate's kill",
-            "This hero sees a teammate get a kill. Entries are keyed by the teammate who got it.",
+            "When this hero sees a teammate get a kill. Groups are by which teammate got it.",
             Shape.Keyed, "SawKills", ["HeroID", "SculptID"], NewEntry: true, HeroKey: true),
         new("SawEnemyKillVoices", "Kills", "A teammate goes down",
-            "This hero sees a teammate killed. Entries are keyed by the teammate who died.",
+            "When this hero sees a teammate killed. Groups are by which teammate died.",
             Shape.Keyed, "SawKills", ["HeroID", "SculptID"], NewEntry: true, HeroKey: true),
 
         // ---- abilities and buffs -----------------------------------------------------------
@@ -78,20 +78,20 @@ public static class VoiceTriggers
         // Base or Advance state); the game plays the first whose condition holds, so the
         // condition is a key too, or a line meant for one would land in the other.
         new("AbilitiesVoices", "Abilities and buffs", "Ability lines",
-            "When the entry's ability reaches its stage (activate, end, ...), under the entry's condition (None: always).",
+            "When this hero uses an ability, or it reaches a later stage. Some groups play only while a team-up is active.",
             Shape.List, Keys: ["AbilityID", "Stage", "ConditionTag.TagName"]),
         // The game picks an applied buff's entry by the ability it came from alone; the kind of
         // buff is compared only for a buff no ability applied (VoCompProxy_Buff._get_vo_config).
         // Both stay keys, so entries that differ only by their tag stay apart.
         new("ApplyBuffVoices", "Abilities and buffs", "Gives a buff",
-            "When this hero applies any buff from the entry's ability; the buff's kind (its tag) counts only for buffs no ability applied. A new entry needs an ability that has none yet.",
+            "When this hero buffs or debuffs someone with the ability a group names. A new group needs an ability that has none yet.",
             Shape.List, Keys: ["Tag.TagName", "OwnedAbilityID"], NewEntry: true, PickKey: "OwnedAbilityID"),
         new("TakeBuffVoices", "Abilities and buffs", "Receives a buff",
-            "When this hero receives the entry's kind of buff (its tag), from the entry's ability (0: any).",
+            "When this hero gets the kind of buff or debuff a group names, from any ability unless it names one.",
             Shape.List, Keys: ["Tag.TagName", "OwnedAbilityID"], NewEntry: true, HealTagDefers: true),
         new("LowHpHealBuffVoiceConfig", "Abilities and buffs", "Healed while low", "Healed while on low health.", Shape.Single),
         new("NormalHpHealBuffVoiceConfig", "Abilities and buffs", "Healed", "Healed while not on low health.", Shape.Single),
-        new("ReviveVoices", "Abilities and buffs", "Revived", "Revived by a teammate's ability listed in the entry.", Shape.List),
+        new("ReviveVoices", "Abilities and buffs", "Revived", "When a teammate's ability revives this hero.", Shape.List),
         new("RebornVoices", "Abilities and buffs", "Respawn", "When this hero respawns.", Shape.Single),
         new("HealthPackVoices", "Abilities and buffs", "Health pack", "When this hero picks up a health pack.", Shape.Single),
         new("DamagedVoices", "Abilities and buffs", "Takes damage", "When this hero takes heavy damage.", Shape.Single),
@@ -101,18 +101,18 @@ public static class VoiceTriggers
 
         // ---- team ----------------------------------------------------------------------------
         new("SynergyEntranceVoices", "Team", "Team-up entrance",
-            "When this hero joins with the team-up partner in the entry. Base lines play at the base level.",
+            "When this hero is in a match with a team-up partner.",
             Shape.List, Keys: ["BondID"], Voices: "BaseVoices"),
         new("ChangeHeroVoices", "Team", "Picked mid-match", "When a player switches to this hero.", Shape.Single),
 
         // ---- maps and objectives ----------------------------------------------------------
         new("EnemySpottedVoices", "Maps and objectives", "Spots an enemy", "When this hero spots an enemy.", Shape.Single),
         new("SniperSpottedVoices", "Maps and objectives", "Spots a sniper", "When this hero spots an enemy sniper.", Shape.Single),
-        new("BuildingSpottedVoices", "Maps and objectives", "Spots a building", "When this hero spots the entry's kind of summoned building.", Shape.List, Keys: ["BuildingTag.TagName"], NewEntry: true),
-        new("BuildingDestroyedVoices", "Maps and objectives", "Destroys a building", "When this hero destroys the entry's kind of summoned building.", Shape.List, Keys: ["BuildingTag.TagName"], NewEntry: true),
-        new("EscortingPayloadVoices", "Maps and objectives", "Escorting", "While escorting the payload, on the entry's map.", Shape.Keyed, "EscortVoices", ["BindMapName"], NewEntry: true),
-        new("RemindEscortVoices", "Maps and objectives", "Reminds to escort", "Reminding the team to escort, on the entry's map.", Shape.Keyed, "EscortVoices", ["BindMapName"], NewEntry: true),
-        new("TriggerAmbientVoices", "Maps and objectives", "Map spots", "Entering the entry's map trigger.", Shape.Keyed, "TriggerVoices", ["TriggerKey"], NewEntry: true),
+        new("BuildingSpottedVoices", "Maps and objectives", "Spots a building", "When this hero spots the kind of summoned object a group names.", Shape.List, Keys: ["BuildingTag.TagName"], NewEntry: true),
+        new("BuildingDestroyedVoices", "Maps and objectives", "Destroys a building", "When this hero destroys the kind of summoned object a group names.", Shape.List, Keys: ["BuildingTag.TagName"], NewEntry: true),
+        new("EscortingPayloadVoices", "Maps and objectives", "Escorting", "While escorting the payload, by map.", Shape.Keyed, "EscortVoices", ["BindMapName"], NewEntry: true),
+        new("RemindEscortVoices", "Maps and objectives", "Reminds to escort", "Reminding the team to escort, by map.", Shape.Keyed, "EscortVoices", ["BindMapName"], NewEntry: true),
+        new("TriggerAmbientVoices", "Maps and objectives", "Map spots", "When this hero walks into a certain spot on a map.", Shape.Keyed, "TriggerVoices", ["TriggerKey"], NewEntry: true),
 
         // ---- match flow ----------------------------------------------------------------------
         new("AttackRunningOutTimeVoices", "Match flow", "Time running out (attacking)", "Time is running out while attacking.", Shape.Single),
@@ -151,7 +151,7 @@ public static class VoiceTriggers
     private static UObject LoadItem(GameSession session, string itemPackage)
     {
         var pkg = VoiceSet.VfsPath(itemPackage)[..^".uasset".Length];
-        return session.Provider.LoadPackageObject(pkg + "." + System.IO.Path.GetFileName(pkg));
+        return session.LoadObject<UObject>(pkg + "." + System.IO.Path.GetFileName(pkg));
     }
 
     private static List<Entry> Entries(UObject item, Trigger t)
@@ -227,8 +227,8 @@ public static class VoiceTriggers
         entries.FirstOrDefault(e => keys.Count > 0 && keys.All(kv => e.Keys.TryGetValue(kv.Key, out var v)
                                                                   && VoiceItemPath.SameKey(v, kv.Value)));
 
-    /// <summary>What one row of a voice table says, and whether "relevant" players hear it (bRelevantHear).</summary>
-    public sealed record Row(string Subtitle, bool Relevant);
+    /// <summary>What one row of a voice table says, whether "relevant" players hear it (bRelevantHear), and the event it plays.</summary>
+    public sealed record Row(string Subtitle, bool Relevant, string Event);
 
     /// <summary>
     /// Every line of a voice set's table by VoiceID, so an entry can be shown by what its lines
@@ -237,12 +237,13 @@ public static class VoiceTriggers
     public static Dictionary<int, Row> Rows(GameSession session, VoiceSet set)
     {
         var pkg = VoiceSet.VfsPath(set.TablePackage)[..^".uasset".Length];
-        var dt = session.Provider.LoadPackageObject<CUE4Parse.UE4.Assets.Exports.Engine.UDataTable>(pkg + "." + System.IO.Path.GetFileName(pkg));
+        var dt = session.LoadObject<CUE4Parse.UE4.Assets.Exports.Engine.UDataTable>(pkg + "." + System.IO.Path.GetFileName(pkg));
         var map = new Dictionary<int, Row>();
         foreach (var (_, row) in dt.RowMap)
             map[row.GetOrDefault<int>("VoiceID")] = new Row(
                 session.Localize(row.GetOrDefault<CUE4Parse.UE4.Objects.Core.i18N.FText>("Lines")),
-                row.GetOrDefault<bool>("bRelevantHear"));
+                row.GetOrDefault<bool>("bRelevantHear"),
+                row.GetOrDefault<CUE4Parse.UE4.Objects.UObject.FPackageIndex>("Event")?.Name);
         return map;
     }
 

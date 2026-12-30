@@ -1,6 +1,7 @@
 using System.IO;
 using System.Buffers.Binary;
 using System.Text;
+using Xzound;
 
 namespace MRAudioKit;
 
@@ -112,7 +113,8 @@ public static class BnkBuilder
             byte[] payload;
             if (replacements.TryGetValue(e.Id, out var custom) && custom is { Length: > 0 })
             {
-                payload = custom;
+                // A wem an older XzoundWave wrote, staged again, goes in repaired.
+                payload = XzoundCore.Repair(custom);
                 replaced++;
             }
             else
@@ -153,6 +155,29 @@ public static class BnkBuilder
             outMs.Write(s.Body);
         }
         return new BuildResult(outMs.ToArray(), replaced, notes);
+    }
+
+    /// <summary>
+    /// The bank with every medium an older XzoundWave wrote repaired
+    /// (<see cref="XzoundCore.Repair"/>), or the very same array when none needed it.
+    /// </summary>
+    public static byte[] RepairMedia(byte[] bank)
+    {
+        List<Section> sections;
+        try { sections = ReadSections(bank); }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or IndexOutOfRangeException) { return bank; }
+        var didx = sections.FirstOrDefault(s => s.Tag == "DIDX");
+        var data = sections.FirstOrDefault(s => s.Tag == "DATA");
+        if (didx is null || data is null) return bank;
+        var fixes = new Dictionary<uint, byte[]>();
+        foreach (var e in ReadDidx(didx.Body))
+        {
+            if (e.Offset + (long)e.Size > data.Body.Length) return bank;
+            var wem = data.Body.AsSpan((int)e.Offset, (int)e.Size).ToArray();
+            var repaired = XzoundCore.Repair(wem);
+            if (!ReferenceEquals(repaired, wem)) fixes[e.Id] = repaired;
+        }
+        return fixes.Count == 0 ? bank : Build(bank, fixes).Bytes;
     }
 
     // ---- wem sanity, so a wrong-codec file is refused with a reason ---------

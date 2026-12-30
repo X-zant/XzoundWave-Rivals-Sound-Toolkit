@@ -86,6 +86,13 @@ public sealed class ModSet
     /// <summary>Loaded .bnk files. The loose files are <see cref="LooseFiles"/>.</summary>
     public int Count => _byStem.Count;
     public IReadOnlyCollection<Entry> All => _byStem.Values;
+
+    // A voice bank ships once per language under one name. The list shows one of them, the open
+    // language's when the mod has it; the others are kept here, for the builds that write them.
+    private readonly Dictionary<string, Entry> _otherLanguages = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Every loaded .bnk, the other languages' copies of the shown ones included.</summary>
+    public IEnumerable<Entry> AllLanguages => _byStem.Values.Concat(_otherLanguages.Values);
     public IReadOnlyCollection<Loose> LooseFiles => _loose.Values;
     public bool Any => _byStem.Count > 0 || _loose.Count > 0;
 
@@ -104,18 +111,39 @@ public sealed class ModSet
     public Entry Add(GameSession session, ModBank.Bank bank, string source, out Entry replaced)
     {
         var stem = Path.GetFileNameWithoutExtension(bank.Name);
-        _byStem.TryGetValue(stem, out replaced);
+        var language = GameSession.LanguageOf(bank.MountedAt);
+        _byStem.TryGetValue(stem, out var shown);
+        var shownIn = shown is null ? null : GameSession.LanguageOf(shown.Bank.MountedAt);
+        var beside = language is not null && shownIn is not null && !language.Equals(shownIn, StringComparison.OrdinalIgnoreCase);
+        replaced = beside ? _otherLanguages.GetValueOrDefault(LanguageKey(language, stem)) : shown;
 
         var sounds = ModBank.ToSounds(session, bank);
         var changed = sounds.Rows.Count(r => r.ModTag is "MODDED" or "NEW");
         var entry = new Entry(stem, bank.Name, source, bank, sounds, changed);
+        if (beside && !language.Equals(session?.Language, StringComparison.OrdinalIgnoreCase))
+        {
+            _otherLanguages[LanguageKey(language, stem)] = entry;
+            return entry;
+        }
+        if (beside)
+        {
+            _otherLanguages.Remove(LanguageKey(language, stem));
+            _otherLanguages[LanguageKey(shownIn, stem)] = shown;
+        }
         _byStem[stem] = entry;
         return entry;
     }
 
-    public bool Remove(string stem) => stem is not null && _byStem.Remove(stem);
+    private static string LanguageKey(string language, string stem) => $"{language}|{stem}";
 
-    public void Clear() { _byStem.Clear(); _loose.Clear(); _reaching.Clear(); }
+    public bool Remove(string stem)
+    {
+        if (stem is null) return false;
+        foreach (var l in GameSession.Languages) _otherLanguages.Remove(LanguageKey(l, stem));
+        return _byStem.Remove(stem);
+    }
+
+    public void Clear() { _byStem.Clear(); _otherLanguages.Clear(); _loose.Clear(); _reaching.Clear(); }
 
     private static string PathKey(string mountedAt) => mountedAt.Replace('\\', '/').TrimStart('/');
 

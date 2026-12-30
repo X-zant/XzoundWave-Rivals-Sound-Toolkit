@@ -573,7 +573,7 @@ public partial class MainWindow : Window
             }
             ShowRows();
         }
-        catch (Exception ex) { Say("could not read that: " + ex.Message); }
+        catch (Exception ex) { Say("could not read that: " + Trouble.Of(ex)); }
     }
 
     /// <summary>The same, with nothing awaited. See LoadGameSync.</summary>
@@ -588,7 +588,7 @@ public partial class MainWindow : Window
             }
             ShowRows();
         }
-        catch (Exception ex) { Say("could not read that: " + ex.Message); }
+        catch (Exception ex) { Say("could not read that: " + Trouble.Of(ex)); }
     }
 
     private List<SkinEntry> NeedReading() =>
@@ -678,6 +678,14 @@ public partial class MainWindow : Window
              "Plays a file of yours every time this sound's event plays, beside what it already " +
              "plays (music under an ult, say). Nothing of the game's is replaced. Saved in the " +
              "project, listed under \"Added sounds\", and put in by Build mod.");
+        // Instead of the game's sound some of the time: Wwise picks one each time the event plays.
+        var addAlt = Item("Add as an alternative…", () => _ = AddAlternativeAsync(),
+             "Plays a file of yours INSTEAD of this sound some of the time: each time the event plays, " +
+             "the game picks the original or one of its alternatives. How it picks is yours to set under " +
+             "How this event plays. Saved in the project, listed under \"Added sounds\", and put in by Build mod.");
+        var plays = Item("How this event plays…", OpenPlayback,
+             "Which of the event's sounds comes next and how often, one or all of them, in what order, with " +
+             "what between them, and which are left out. For the game's own sets of sounds as well as yours.");
         var removeLayer = Item("Remove added sound", RemoveLayers);
         menu.Opening += (_, _) =>
         {
@@ -685,7 +693,10 @@ public partial class MainWindow : Window
             var added = picked.Count > 0 && picked.All(IsAddedRow);
             removeLayer.IsVisible = added;
             addLayer.IsVisible = !added;
+            addAlt.IsVisible = !added;
             addLayer.IsEnabled = picked.Count == 1 && !IsProjectRow(picked[0]);
+            addAlt.IsEnabled = addLayer.IsEnabled;
+            plays.IsEnabled = picked.Count == 1 && (added || addLayer.IsEnabled);
         };
         menu.Items.Add(new Separator());
         Item("Copy media id(s)", () => _ = CopyIds());
@@ -1111,7 +1122,7 @@ public partial class MainWindow : Window
             // A project opened before the game was, or the mods a reload closed.
             await ReopenModsAfterLoad();
         }
-        catch (Exception ex) { Say("could not load the game: " + ex.Message); }
+        catch (Exception ex) { Say("could not load the game: " + Trouble.Of(ex)); }
         finally { _mounting = false; RefreshSetupNeeded(); }
     }
 
@@ -1133,7 +1144,7 @@ public partial class MainWindow : Window
             _session.Mount(_settings, _ => { });
             AfterMount();
         }
-        catch (Exception ex) { Say("could not load the game: " + ex.Message); }
+        catch (Exception ex) { Say("could not load the game: " + Trouble.Of(ex)); }
         finally { RefreshSetupNeeded(); }
     }
 

@@ -62,7 +62,7 @@ public static class VolumeTool
     /// of music with 77.937 s carrying a repeat of the loop and vgmstream's ten second
     /// fade baked into the audio, at nearly twice the size of what it was given.
     /// </summary>
-    private static WwiseWem.WavData Decode(byte[] wem, string vgmstreamPath)
+    public static WwiseWem.WavData Decode(byte[] wem, string vgmstreamPath)
     {
         if (FormatTag(wem) == 0xFFFE)
         {

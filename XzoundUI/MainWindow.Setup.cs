@@ -337,7 +337,7 @@ public partial class MainWindow
         {
             // UpdateAsync answers with a message rather than throwing for anything it
             // expects, so anything landing here is unexpected and must still not throw.
-            Say("could not fetch the usmap: " + ex.Message);
+            Say("could not fetch the usmap: " + Trouble.Of(ex));
         }
         finally
         {

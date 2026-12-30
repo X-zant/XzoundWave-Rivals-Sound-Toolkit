@@ -144,7 +144,7 @@
     <Border Grid.Row="1" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1"
             Padding="8">
       <Grid ColumnDefinitions="*,Auto">
-        <WrapPanel x:Name="Toolbar" Grid.Column="0" Orientation="Horizontal"/>
+        <WrapPanel x:Name="Toolbar" LineSpacing="6" Grid.Column="0" Orientation="Horizontal"/>
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"
                     VerticalAlignment="Center">
           <!-- Not in the mockup, which was drawing the Mods tab rather than the whole

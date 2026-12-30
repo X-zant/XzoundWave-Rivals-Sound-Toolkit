@@ -113,7 +113,10 @@ public static class ModMerge
                 Dump(cb, Path.Combine(extractTo, "secondary - " + Safe(Name(secondaryPath))), bankName);
             }
 
-            if (payload.Count == 0) continue;
+            // The priority mod's level for a sound over the secondary's, as with its audio.
+            var levels = new Dictionary<uint, double>(cb?.Levels ?? []);
+            foreach (var (id, gain) in ca?.Levels ?? []) levels[id] = gain;
+            if (payload.Count == 0 && levels.Count == 0) continue;
 
             // Rebuild from the SHIPPED bank, not from either mod's copy: starting from
             // one mod's file would silently inherit everything else that mod changed.
@@ -133,9 +136,10 @@ public static class ModMerge
             catch (Exception ex) { log.AppendLine($"{bankName}: {ex.Message}"); continue; }
 
             var built = BnkBuilder.Build(orig, payload);
+            var merged = SoundLevels.Restore(built.Bytes, orig, vanillaPath, levels, out _) ?? built.Bytes;
             var dest = Path.Combine(outRoot, vanillaPath.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-            File.WriteAllBytes(dest, built.Bytes);
+            File.WriteAllBytes(dest, merged);
             banks++;
             log.AppendLine($"{bankName}: {built.Replaced} merged " +
                            $"({ca?.Changed.Count ?? 0} priority, {cb?.Changed.Count ?? 0} secondary), " +
@@ -241,12 +245,13 @@ public static class ModMerge
         {
             progress?.Invoke($"{role}: diffing {bank.Name}…");
             var cmp = ModBank.Compare(session, bank);
-            if (cmp.Changed.Count == 0)
+            if (cmp.Changed.Count == 0 && cmp.Levels.Count == 0)
             {
                 skipped.Add($"{bank.Name} ({role}): nothing changed from the shipped bank");
                 continue;
             }
-            map[bank.Name] = cmp;
+            // A voice bank ships once per language under one name: each is a bank of its own here.
+            map[GameSession.LanguageOf(cmp.ShippedPath) is { } l ? $"{bank.Name} ({l})" : bank.Name] = cmp;
         }
         return map;
     }
@@ -254,7 +259,7 @@ public static class ModMerge
     private static void Dump(ModBank.Comparison c, string root, string bankName)
     {
         if (c is null || c.Changed.Count == 0) return;
-        var dir = Path.Combine(root, Path.GetFileNameWithoutExtension(bankName));
+        var dir = Path.Combine(root, bankName.Replace(".bnk", "", StringComparison.OrdinalIgnoreCase));
         Directory.CreateDirectory(dir);
         foreach (var (id, bytes) in c.Changed)
         {

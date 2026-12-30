@@ -45,7 +45,7 @@ public static class VoiceSets
 
     public static List<VoiceSet> Discover(GameSession session)
     {
-        var skins = session.Provider.LoadPackageObject<UDataTable>(SkinTable);
+        var skins = session.LoadObject<UDataTable>(SkinTable);
         var sets = new Dictionary<string, (string hero, string table, List<string> items, List<int> skinIds, SortedSet<int> sculpts)>();
         foreach (var (key, row) in skins.RowMap)
         {
